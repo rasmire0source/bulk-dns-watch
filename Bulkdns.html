@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bulk DNS Watch — Powered by rushresources</title>
+
+  <!-- Google Fonts: Inter for UI, JetBrains Mono for technical DNS data -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'ui-sans-serif', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace']
+          },
+          colors: {
+            panel: '#f4f6f9',
+            line: '#dfe3e8',
+            ink: '#1f2937',
+            muted: '#64748b',
+            utility: '#1a73e8',
+            'utility-hover': '#1557b0'
+          }
+        }
+      }
+    };
+  </script>
+</head>
+<body class="bg-slate-50 text-ink font-sans antialiased min-h-screen flex flex-col">
+
+  <!-- Top Gradient Accent Strip -->
+  <div class="h-1 w-full bg-gradient-to-r from-blue-600 via-indigo-500 to-cyan-500"></div>
+
+  <!-- Compact White Top Header Bar -->
+  <header class="bg-white border-b border-slate-200/90 shadow-xs">
+    <div class="max-w-6xl mx-auto px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <span class="w-2.5 h-2.5 rounded-full bg-gradient-to-tr from-blue-600 to-cyan-400 ring-4 ring-blue-50 shrink-0"></span>
+        <div class="flex flex-col leading-tight">
+          <h1 class="text-base font-bold tracking-tight text-slate-900">Bulk DNS Watch</h1>
+          <span class="text-[10px] font-normal text-[#8b95a5]">Powered by rushresources</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <span
+          id="headerTargetCount"
+          class="font-mono text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-full px-2.5 py-0.5"
+        >
+          0 targets
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="max-w-6xl w-full mx-auto px-3 sm:px-5 py-4 space-y-4 flex-1">
+
+    <!-- Upper Lookup Panel (Single Bordered Box) -->
+    <section class="bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden">
+      <div class="bg-gradient-to-r from-blue-50/80 via-indigo-50/40 to-cyan-50/50 border-b border-slate-200/80 px-3.5 sm:px-4 py-2 flex items-center justify-between">
+        <label for="domainInput" class="text-xs font-semibold text-slate-800">
+          Domains / IPv4 <span class="font-normal text-slate-500">(newline, comma, semicolon, or space separated)</span>
+        </label>
+        <span class="text-[11px] text-slate-500 hidden sm:inline">
+          Auto-strips protocols, paths, ports, <span class="font-mono text-indigo-600">_dmarc.</span> &amp; duplicates
+        </span>
+      </div>
+
+      <div class="p-3 sm:p-4 space-y-3">
+        <!-- Bulk Domain / IPv4 Textarea -->
+        <div>
+          <textarea
+            id="domainInput"
+            rows="7"
+            spellcheck="false"
+            placeholder="Paste domains, DKIM/TXT hosts, or IPv4 addresses (one per line or comma/space-separated)&#10;google.com&#10;github.com&#10;www.cloudflare.com&#10;goods54._domainkey.curatedgoodsclub.com&#10;8.8.8.8"
+            class="w-full min-h-[155px] sm:min-h-[175px] bg-slate-50/40 border border-slate-200 rounded-md px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 resize-y shadow-inner transition-colors"
+          ></textarea>
+        </div>
+
+        <!-- Compact Control Row -->
+        <div class="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
+          <!-- Record Type Pills (Single Active Selection, Default: A) -->
+          <div id="recordTypeGroup" class="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="DNS Record Type">
+            <button type="button" data-type="A" title="Root domains check A + NS; subdomains check A only" aria-checked="true" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-semibold transition-all bg-gradient-to-r from-blue-600 to-indigo-600 text-white border-transparent shadow-sm">A</button>
+            <button type="button" data-type="AAAA" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">AAAA</button>
+            <button type="button" data-type="CNAME" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">CNAME</button>
+            <button type="button" data-type="MX" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">MX</button>
+            <button type="button" data-type="TXT" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">TXT</button>
+            <button type="button" data-type="NS" title="Checks NS records only" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">NS</button>
+            <button type="button" data-type="SOA" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">SOA</button>
+            <button type="button" data-type="CAA" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">CAA</button>
+            <button type="button" data-type="DMARC" title="Checks _dmarc TXT record; provides formatted DMARC if missing" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700">DMARC</button>
+            <button type="button" data-type="A_DMARC" title="Checks A (+ NS for root domains) and DMARC records together" aria-checked="false" role="radio" class="record-pill px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-all bg-purple-50/60 text-purple-700 border-purple-200 hover:border-purple-400 hover:bg-purple-100/70">A + DMARC</button>
+          </div>
+
+          <!-- Resolver & Action Buttons -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            <select
+              id="resolverSelect"
+              aria-label="DNS Resolver"
+              class="bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:bg-white focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+            >
+              <option value="google" selected>Google (8.8.8.8)</option>
+              <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+              <option value="both">Compare Both</option>
+            </select>
+
+            <button
+              id="clearBtn"
+              type="button"
+              class="px-2.5 py-1.5 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 transition-colors"
+            >
+              Clear
+            </button>
+
+            <button
+              id="stopBtn"
+              type="button"
+              disabled
+              class="px-2.5 py-1.5 rounded-md border border-rose-300 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-45 disabled:border-slate-200 disabled:bg-white disabled:text-slate-400 disabled:cursor-not-allowed transition-colors"
+            >
+              Stop
+            </button>
+
+            <button
+              id="checkDnsBtn"
+              type="button"
+              class="px-4 py-1.5 rounded-md bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-semibold shadow-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Check DNS
+            </button>
+          </div>
+        </div>
+
+        <!-- Inline Validation Warning -->
+        <p id="lookupNotice" class="hidden text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5"></p>
+      </div>
+    </section>
+
+    <!-- Results Table Panel -->
+    <section class="bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden">
+      <!-- Thin 3px Animated Progress Bar -->
+      <div class="h-[3px] w-full bg-slate-100 overflow-hidden">
+        <div id="progressBar" class="h-full w-0 bg-gradient-to-r from-blue-500 via-indigo-500 to-cyan-400 transition-all duration-150"></div>
+      </div>
+
+      <!-- Compact Filter & Export Toolbar -->
+      <div class="bg-slate-50/90 border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+          <input
+            id="searchInput"
+            type="text"
+            placeholder="Filter by domain/IP, type, or value..."
+            class="w-full sm:w-64 bg-white border border-slate-200 rounded-md px-2.5 py-1 text-xs text-ink placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+          />
+
+          <select
+            id="statusFilter"
+            aria-label="Filter by Status"
+            class="bg-white border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-700 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+          >
+            <option value="ALL" selected>Status: All</option>
+            <option value="OK">OK</option>
+            <option value="NO DATA">No Data</option>
+            <option value="NXDOMAIN">NXDOMAIN</option>
+            <option value="ERROR">Error</option>
+            <option value="DIFF">Diff</option>
+          </select>
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            id="copyValuesBtn"
+            type="button"
+            disabled
+            class="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+          >
+            Copy Values
+          </button>
+          <button
+            id="exportCsvBtn"
+            type="button"
+            disabled
+            class="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-300 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+          >
+            Export CSV
+          </button>
+        </div>
+      </div>
+
+      <!-- Clean 5-Column Results Table -->
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="bg-gradient-to-r from-slate-50 via-blue-50/40 to-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+              <th class="px-3.5 py-2.5 w-[26%]">Domain / IP</th>
+              <th class="px-3.5 py-2.5 w-[8%]">Type</th>
+              <th class="px-3.5 py-2.5 w-[42%]">DNS Records / Value</th>
+              <th class="px-3.5 py-2.5 w-[10%]">TTL</th>
+              <th class="px-3.5 py-2.5 w-[14%] text-right">Status</th>
+            </tr>
+          </thead>
+          <tbody id="resultsBody" class="text-xs">
+            <tr>
+              <td colspan="5" class="px-4 py-10 text-center text-slate-500">
+                Enter domains or IPv4 addresses above and click <span class="font-semibold text-blue-600">Check DNS</span> to start a lookup.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Non-Intrusive Toast Notification -->
+  <div
+    id="toast"
+    role="status"
+    aria-live="polite"
+    class="pointer-events-none fixed bottom-4 right-4 z-50 opacity-0 translate-y-2 transition-all duration-200 bg-slate-900 text-white text-xs font-medium px-3.5 py-2 rounded-md shadow-lg border border-blue-500/30"
+  ></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* =====================================================================
+       * Constants & DNS Type Mapping
+       * ===================================================================== */
+      const DNS_TYPE_CODES = {
+        A: 1,
+        NS: 2,
+        CNAME: 5,
+        SOA: 6,
+        PTR: 12,
+        MX: 15,
+        TXT: 16,
+        AAAA: 28,
+        CAA: 257,
+        DMARC: 16
+      };
+
+      const TYPE_BADGE_CLASSES = {
+        A: 'bg-blue-50 text-blue-700 border-blue-200',
+        AAAA: 'bg-sky-50 text-sky-700 border-sky-200',
+        CNAME: 'bg-cyan-50 text-cyan-700 border-cyan-200',
+        MX: 'bg-violet-50 text-violet-700 border-violet-200',
+        TXT: 'bg-amber-50 text-amber-700 border-amber-200',
+        NS: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+        SOA: 'bg-slate-100 text-slate-700 border-slate-200',
+        CAA: 'bg-teal-50 text-teal-700 border-teal-200',
+        DMARC: 'bg-purple-50 text-purple-700 border-purple-200',
+        PTR: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+      };
+
+      const TWO_LEVEL_PUBLIC_SUFFIXES = new Set([
+        'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+        'co.in', 'net.in', 'org.in', 'gov.in', 'ac.in', 'edu.in',
+        'com.au', 'net.au', 'org.au', 'edu.au',
+        'co.jp', 'ne.jp', 'or.jp',
+        'com.br', 'com.sg', 'com.my',
+        'co.nz', 'co.za', 'com.mx', 'com.tr',
+        'com.cn', 'com.hk', 'com.tw',
+        'com.pk', 'com.bd', 'com.np',
+        'co.id', 'com.ph', 'com.vn', 'com.ua',
+        'com.ar', 'com.co', 'com.pe', 'com.sa', 'com.eg', 'com.ng',
+        'co.ke', 'co.il', 'co.kr',
+        'com.pl', 'com.es', 'com.fr', 'com.de', 'com.it'
+      ]);
+
+      const CONCURRENCY_LIMIT = 6;
+      const FETCH_TIMEOUT_MS = 8000;
+
+      /* =====================================================================
+       * Application State
+       * ===================================================================== */
+      const state = {
+        selectedType: 'A',
+        results: [],
+        isRunning: false,
+        userStopped: false,
+        scanAbortController: null,
+        toastTimer: null
+      };
+
+      /* =====================================================================
+       * Safe DOM Element Registry
+       * ===================================================================== */
+      const $ = (id) => document.getElementById(id);
+
+      const dom = {
+        headerTargetCount: $('headerTargetCount'),
+        domainInput: $('domainInput'),
+        recordTypeGroup: $('recordTypeGroup'),
+        resolverSelect: $('resolverSelect'),
+        clearBtn: $('clearBtn'),
+        stopBtn: $('stopBtn'),
+        checkDnsBtn: $('checkDnsBtn'),
+        lookupNotice: $('lookupNotice'),
+        progressBar: $('progressBar'),
+        searchInput: $('searchInput'),
+        statusFilter: $('statusFilter'),
+        copyValuesBtn: $('copyValuesBtn'),
+        exportCsvBtn: $('exportCsvBtn'),
+        resultsBody: $('resultsBody'),
+        toast: $('toast')
+      };
+
+      /* =====================================================================
+       * Core Utility Helpers
+       * ===================================================================== */
+
+      function on(el, eventName, handler) {
+        if (el && typeof el.addEventListener === 'function') {
+          el.addEventListener(eventName, handler);
+        }
+      }
+
+      function setText(el, text) {
+        if (el) {
+          el.textContent = text;
+        }
+      }
+
+      function escapeHtml(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function showToast(message) {
+        if (!dom.toast) return;
+        dom.toast.textContent = message;
+        dom.toast.classList.remove('opacity-0', 'translate-y-2');
+        dom.toast.classList.add('opacity-100', 'translate-y-0');
+        if (state.toastTimer) {
+          clearTimeout(state.toastTimer);
+        }
+        state.toastTimer = setTimeout(() => {
+          if (!dom.toast) return;
+          dom.toast.classList.remove('opacity-100', 'translate-y-0');
+          dom.toast.classList.add('opacity-0', 'translate-y-2');
+        }, 2000);
+      }
+
+      function fallbackCopyText(text) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          ta.setSelectionRange(0, ta.value.length);
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          return ok;
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function copyToClipboard(text, label) {
+        const displayLabel = label ? `Copied: ${label}` : 'Copied to clipboard';
+        if (fallbackCopyText(text)) {
+          showToast(displayLabel);
+          return;
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard
+            .writeText(text)
+            .then(() => showToast(displayLabel))
+            .catch(() => showToast('Copy failed'));
+        } else {
+          showToast('Copy failed');
+        }
+      }
+
+      function showLookupNotice(message) {
+        if (!dom.lookupNotice) return;
+        if (!message) {
+          dom.lookupNotice.textContent = '';
+          dom.lookupNotice.classList.add('hidden');
+        } else {
+          dom.lookupNotice.textContent = message;
+          dom.lookupNotice.classList.remove('hidden');
+        }
+      }
+
+      /* =====================================================================
+       * Target Parsing, IPv4 Reverse DNS & Root Domain Helpers
+       * ===================================================================== */
+
+      function isValidIPv4(value) {
+        if (typeof value !== 'string') return false;
+        const parts = value.trim().split('.');
+        if (parts.length !== 4) return false;
+        return parts.every((part) => {
+          if (!/^\d{1,3}$/.test(part)) return false;
+          const num = Number(part);
+          return num >= 0 && num <= 255 && String(num) === part;
+        });
+      }
+
+      function toReverseDnsName(ipv4) {
+        return `${ipv4.trim().split('.').reverse().join('.')}.in-addr.arpa`;
+      }
+
+      function sanitizeTarget(raw) {
+        if (!raw) return '';
+        let cleaned = String(raw).trim().toLowerCase();
+        if (!cleaned) return '';
+
+        // Strip protocol, userinfo, paths/queries/fragments, ports, and trailing dots
+        cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+        cleaned = cleaned.replace(/^\/\//, '');
+        cleaned = cleaned.replace(/[/?#].*$/, '');
+        cleaned = cleaned.replace(/^.*@/, '');
+        cleaned = cleaned.replace(/:\d+$/, '');
+        cleaned = cleaned.replace(/^\.+|\.+$/g, '');
+
+        // Strip leading _dmarc. prefix if pasted directly
+        cleaned = cleaned.replace(/^(_dmarc\.)+/i, '');
+
+        if (!cleaned) return '';
+        if (isValidIPv4(cleaned)) return cleaned;
+
+        // Validate domain labels (allow underscores in non-TLD labels for DKIM/SRV/TXT records like _domainkey)
+        if (!cleaned.includes('.')) return '';
+        const labels = cleaned.split('.');
+        const isValidDomain = labels.every((lbl, idx) => {
+          if (lbl.length < 1 || lbl.length > 63) return false;
+          const isTld = idx === labels.length - 1;
+          return isTld
+            ? /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(lbl)
+            : /^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/.test(lbl);
+        });
+        return isValidDomain ? cleaned : '';
+      }
+
+      function parseTargets(rawText) {
+        if (!rawText) return [];
+        const tokens = String(rawText).split(/[\s,;]+/);
+        const seen = new Set();
+        const result = [];
+        for (const token of tokens) {
+          const clean = sanitizeTarget(token);
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            result.push(clean);
+          }
+        }
+        return result;
+      }
+
+      function isRootDomain(domain) {
+        if (!domain || isValidIPv4(domain)) return false;
+        const labels = domain.split('.');
+        if (labels.length <= 2) return true;
+        if (labels.length === 3) {
+          const lastTwo = `${labels[1]}.${labels[2]}`;
+          return TWO_LEVEL_PUBLIC_SUFFIXES.has(lastTwo);
+        }
+        return false;
+      }
+
+      function updateTargetCounter() {
+        const targets = parseTargets(dom.domainInput ? dom.domainInput.value : '');
+        const count = targets.length;
+        setText(dom.headerTargetCount, `${count} ${count === 1 ? 'target' : 'targets'}`);
+      }
+
+      function buildSuggestedDmarc(domain) {
+        return `v=DMARC1; p=reject; sp=reject; aspf=r; adkim=s; rua=mailto:dmarcreports@${domain}; ruf=mailto:dmarcfailures@${domain}; fo=1;`;
+      }
+
+      /* =====================================================================
+       * DNS-over-HTTPS (DoH) Engine
+       * ===================================================================== */
+
+      function cleanRecordData(data, recordType) {
+        let str = String(data == null ? '' : data).trim();
+        if (recordType === 'TXT' || recordType === 'DMARC') {
+          str = str.replace(/^"|"$/g, '').replace(/"\s*"/g, '');
+        }
+        return str;
+      }
+
+      async function fetchDoH(target, displayType, provider, scanSignal) {
+        const isDmarc = displayType === 'DMARC';
+        const isPtr = displayType === 'PTR';
+        const qName = isDmarc
+          ? `_dmarc.${target}`
+          : isPtr
+          ? toReverseDnsName(target)
+          : target;
+        const qType = isDmarc ? 'TXT' : displayType;
+        const expectedCode = DNS_TYPE_CODES[displayType] || DNS_TYPE_CODES[qType] || 1;
+
+        const endpoint =
+          provider === 'cloudflare'
+            ? `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(qName)}&type=${encodeURIComponent(qType)}`
+            : `https://dns.google/resolve?name=${encodeURIComponent(qName)}&type=${encodeURIComponent(qType)}`;
+
+        const headers = provider === 'cloudflare' ? { Accept: 'application/dns-json' } : {};
+
+        const localController = new AbortController();
+        const timeoutId = setTimeout(() => localController.abort(), FETCH_TIMEOUT_MS);
+
+        const onScanAbort = () => localController.abort();
+        if (scanSignal) {
+          if (scanSignal.aborted) {
+            clearTimeout(timeoutId);
+            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+          }
+          scanSignal.addEventListener('abort', onScanAbort, { once: true });
+        }
+
+        try {
+          const response = await fetch(endpoint, {
+            method: 'GET',
+            headers,
+            signal: localController.signal
+          });
+
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+
+          const json = await response.json();
+          const rcode = Number(json.Status);
+          const dnssec = Boolean(json.AD);
+          const answers = Array.isArray(json.Answer) ? json.Answer : [];
+
+          if (rcode === 3) {
+            return {
+              status: 'NXDOMAIN',
+              values: [],
+              ttl: null,
+              dnssec,
+              error: null
+            };
+          }
+
+          if (rcode !== 0) {
+            return {
+              status: 'ERROR',
+              values: [],
+              ttl: null,
+              dnssec,
+              error: `DNS RCODE ${rcode}`
+            };
+          }
+
+          let matched = answers.filter((a) => a && Number(a.type) === expectedCode);
+
+          // For DMARC, filter to records starting with v=DMARC1 (case-insensitive)
+          if (isDmarc) {
+            matched = matched.filter((a) => /^v=dmarc1\b/i.test(cleanRecordData(a.data, 'DMARC')));
+          }
+
+          // For A / AAAA / TXT: if no direct answers exist but CNAME answers exist, show the CNAME target(s)
+          if (matched.length === 0 && (displayType === 'A' || displayType === 'AAAA' || displayType === 'TXT')) {
+            const cnameOnly = answers.filter((a) => a && Number(a.type) === DNS_TYPE_CODES.CNAME);
+            if (cnameOnly.length > 0) {
+              const values = cnameOnly.map((a) => `CNAME → ${cleanRecordData(a.data, 'CNAME')}`);
+              const ttl = cnameOnly[0].TTL != null ? Number(cnameOnly[0].TTL) : null;
+              return {
+                status: 'OK',
+                values,
+                ttl,
+                dnssec,
+                error: null
+              };
+            }
+          }
+
+          if (matched.length === 0) {
+            return {
+              status: 'NO DATA',
+              values: [],
+              ttl: null,
+              dnssec,
+              error: null
+            };
+          }
+
+          const values = matched.map((a) => cleanRecordData(a.data, displayType));
+          const ttl = matched[0].TTL != null ? Number(matched[0].TTL) : null;
+
+          return {
+            status: 'OK',
+            values,
+            ttl,
+            dnssec,
+            error: null
+          };
+        } finally {
+          clearTimeout(timeoutId);
+          if (scanSignal) {
+            scanSignal.removeEventListener('abort', onScanAbort);
+          }
+        }
+      }
+
+      async function fetchWithFallback(target, displayType, primaryProvider, scanSignal) {
+        try {
+          return await fetchDoH(target, displayType, primaryProvider, scanSignal);
+        } catch (err) {
+          if (err && err.name === 'AbortError' && state.userStopped) {
+            throw err;
+          }
+          const fallbackProvider = primaryProvider === 'google' ? 'cloudflare' : 'google';
+          return await fetchDoH(target, displayType, fallbackProvider, scanSignal);
+        }
+      }
+
+      function normalizeForCompare(values) {
+        return [...(values || [])]
+          .map((v) => String(v).trim().toLowerCase().replace(/\.$/, ''))
+          .sort()
+          .join('|');
+      }
+
+      async function executeTask(task, resolverMode, scanSignal) {
+        try {
+          if (resolverMode === 'both') {
+            const [gRes, cRes] = await Promise.allSettled([
+              fetchDoH(task.target, task.displayType, 'google', scanSignal),
+              fetchDoH(task.target, task.displayType, 'cloudflare', scanSignal)
+            ]);
+
+            if (state.userStopped) {
+              task.status = 'STOPPED';
+              return;
+            }
+
+            const g = gRes.status === 'fulfilled'
+              ? gRes.value
+              : { status: 'ERROR', values: [], ttl: null, dnssec: false, error: gRes.reason ? gRes.reason.message : 'Failed' };
+            const c = cRes.status === 'fulfilled'
+              ? cRes.value
+              : { status: 'ERROR', values: [], ttl: null, dnssec: false, error: cRes.reason ? cRes.reason.message : 'Failed' };
+
+            const gSig = `${g.status}:${normalizeForCompare(g.values)}`;
+            const cSig = `${c.status}:${normalizeForCompare(c.values)}`;
+            const isDiff = gSig !== cSig;
+
+            task.dnssec = Boolean(g.dnssec || c.dnssec);
+            task.diff = isDiff;
+            task.compare = { google: g, cloudflare: c };
+
+            if (g.status === 'OK' || c.status === 'OK') {
+              task.status = 'OK';
+              task.values = g.values.length ? g.values : c.values;
+              task.ttl = g.ttl != null ? g.ttl : c.ttl;
+            } else if (g.status === 'NXDOMAIN' && c.status === 'NXDOMAIN') {
+              task.status = 'NXDOMAIN';
+              task.values = [];
+              task.ttl = null;
+            } else if (g.status === 'NO DATA' || c.status === 'NO DATA') {
+              task.status = 'NO DATA';
+              task.values = [];
+              task.ttl = null;
+            } else {
+              task.status = 'ERROR';
+              task.values = [];
+              task.ttl = null;
+              task.error = g.error || c.error || 'Lookup failed';
+            }
+          } else {
+            const res = await fetchWithFallback(task.target, task.displayType, resolverMode, scanSignal);
+            task.status = res.status;
+            task.values = res.values;
+            task.ttl = res.ttl;
+            task.dnssec = res.dnssec;
+            task.error = res.error;
+            task.diff = false;
+            task.compare = null;
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError' && state.userStopped) {
+            task.status = 'STOPPED';
+          } else {
+            task.status = 'ERROR';
+            task.values = [];
+            task.ttl = null;
+            task.error = err && err.name === 'AbortError' ? 'Request timed out' : (err && err.message) || 'Network error';
+          }
+        }
+      }
+
+      /* =====================================================================
+       * Task Builder & Bulk Scan Controller
+       * ===================================================================== */
+
+      function buildTasks(targets, selectedType) {
+        const tasks = [];
+        let idCounter = 0;
+
+        for (const target of targets) {
+          const isIp = isValidIPv4(target);
+          let typesToQuery = [];
+
+          if (isIp) {
+            typesToQuery = ['PTR'];
+          } else if (selectedType === 'A') {
+            typesToQuery = isRootDomain(target) ? ['A', 'NS'] : ['A'];
+          } else if (selectedType === 'A_DMARC') {
+            typesToQuery = isRootDomain(target) ? ['A', 'NS', 'DMARC'] : ['A', 'DMARC'];
+          } else {
+            typesToQuery = [selectedType];
+          }
+
+          for (const displayType of typesToQuery) {
+            tasks.push({
+              id: ++idCounter,
+              target,
+              displayType,
+              status: 'CHECKING',
+              values: [],
+              ttl: null,
+              dnssec: false,
+              diff: false,
+              compare: null,
+              error: null
+            });
+          }
+        }
+        return tasks;
+      }
+
+      function setRunningUI(running) {
+        state.isRunning = running;
+        if (dom.checkDnsBtn) {
+          dom.checkDnsBtn.disabled = running;
+          dom.checkDnsBtn.textContent = running ? 'Checking...' : 'Check DNS';
+        }
+        if (dom.stopBtn) {
+          dom.stopBtn.disabled = !running;
+        }
+        const hasResults = state.results.length > 0;
+        if (dom.copyValuesBtn) dom.copyValuesBtn.disabled = !hasResults;
+        if (dom.exportCsvBtn) dom.exportCsvBtn.disabled = !hasResults;
+      }
+
+      function updateProgress(completed, total) {
+        if (!dom.progressBar) return;
+        const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+        dom.progressBar.style.width = `${pct}%`;
+      }
+
+      async function runBulkScan() {
+        if (state.isRunning) return;
+
+        const targets = parseTargets(dom.domainInput ? dom.domainInput.value : '');
+        if (targets.length === 0) {
+          showLookupNotice('Please enter at least one valid domain name or IPv4 address.');
+          return;
+        }
+
+        showLookupNotice('');
+        state.userStopped = false;
+        state.scanAbortController = new AbortController();
+
+        const resolverMode = dom.resolverSelect ? dom.resolverSelect.value : 'google';
+        const tasks = buildTasks(targets, state.selectedType);
+        state.results = tasks;
+
+        setRunningUI(true);
+        updateProgress(0, tasks.length);
+        renderResults();
+
+        let nextIndex = 0;
+        let completed = 0;
+
+        async function worker() {
+          while (nextIndex < tasks.length && !state.userStopped) {
+            const idx = nextIndex++;
+            const task = tasks[idx];
+            await executeTask(task, resolverMode, state.scanAbortController.signal);
+            completed++;
+            updateProgress(completed, tasks.length);
+            renderResults();
+          }
+        }
+
+        const workerCount = Math.min(CONCURRENCY_LIMIT, tasks.length);
+        const workers = [];
+        for (let i = 0; i < workerCount; i++) {
+          workers.push(worker());
+        }
+
+        await Promise.all(workers);
+
+        if (state.userStopped) {
+          for (const t of tasks) {
+            if (t.status === 'CHECKING') {
+              t.status = 'STOPPED';
+            }
+          }
+          renderResults();
+        } else {
+          updateProgress(tasks.length, tasks.length);
+        }
+
+        setRunningUI(false);
+        state.scanAbortController = null;
+      }
+
+      function stopScan() {
+        if (!state.isRunning) return;
+        state.userStopped = true;
+        if (state.scanAbortController) {
+          state.scanAbortController.abort();
+        }
+        showToast('Lookup stopped');
+      }
+
+      /* =====================================================================
+       * Filtering & Table Rendering
+       * ===================================================================== */
+
+      function getFilteredResults() {
+        const query = (dom.searchInput ? dom.searchInput.value : '').trim().toLowerCase();
+        const statusSel = dom.statusFilter ? dom.statusFilter.value : 'ALL';
+
+        return state.results.filter((row) => {
+          if (statusSel !== 'ALL') {
+            if (statusSel === 'DIFF') {
+              if (!row.diff) return false;
+            } else if (row.status !== statusSel) {
+              return false;
+            }
+          }
+
+          if (query) {
+            const haystack = [
+              row.target,
+              row.displayType,
+              row.status,
+              ...(row.values || []),
+              row.error || ''
+            ]
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(query)) return false;
+          }
+
+          return true;
+        });
+      }
+
+      function renderStatusBadges(row) {
+        const badges = [];
+        const base = 'inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wide border';
+
+        if (row.status === 'OK') {
+          badges.push(`<span class="${base} bg-emerald-50 text-emerald-700 border-emerald-200">OK</span>`);
+        } else if (row.status === 'NO DATA') {
+          badges.push(`<span class="${base} bg-amber-50 text-amber-700 border-amber-200">NO DATA</span>`);
+        } else if (row.status === 'NXDOMAIN') {
+          badges.push(`<span class="${base} bg-orange-50 text-orange-700 border-orange-200">NXDOMAIN</span>`);
+        } else if (row.status === 'ERROR') {
+          badges.push(`<span class="${base} bg-rose-50 text-rose-700 border-rose-200">ERROR</span>`);
+        } else if (row.status === 'CHECKING') {
+          badges.push(`<span class="${base} bg-blue-50 text-blue-600 border-blue-200 animate-pulse">CHECKING</span>`);
+        } else if (row.status === 'STOPPED') {
+          badges.push(`<span class="${base} bg-slate-100 text-slate-600 border-slate-200">STOPPED</span>`);
+        }
+
+        if (row.diff) {
+          badges.push(`<span class="${base} bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200" title="Google and Cloudflare returned different results">DIFF</span>`);
+        }
+
+        if (row.dnssec && row.status === 'OK') {
+          badges.push(`<span class="${base} bg-cyan-50 text-cyan-700 border-cyan-200" title="DNSSEC Validated (AD flag)">DNSSEC</span>`);
+        }
+
+        return `<div class="inline-flex flex-wrap justify-end gap-1">${badges.join('')}</div>`;
+      }
+
+      function renderValueCell(row) {
+        if (row.status === 'CHECKING') {
+          return `<span class="text-slate-400 italic">Querying DNS...</span>`;
+        }
+
+        if (row.status === 'STOPPED') {
+          return `<span class="text-slate-400 italic">Stopped before completion</span>`;
+        }
+
+        if (row.status === 'ERROR') {
+          return `<span class="text-rose-600">${escapeHtml(row.error || 'Lookup failed')}</span>`;
+        }
+
+        // Compare Both mismatch breakdown
+        if (row.diff && row.compare) {
+          const gVals = row.compare.google.values.length
+            ? row.compare.google.values.map((v) => `<div class="copyable cursor-pointer hover:text-blue-700 break-all" data-copy="${escapeHtml(v)}" title="Click to copy">${escapeHtml(v)}</div>`).join('')
+            : `<span class="text-slate-400 italic">${escapeHtml(row.compare.google.status)}</span>`;
+          const cVals = row.compare.cloudflare.values.length
+            ? row.compare.cloudflare.values.map((v) => `<div class="copyable cursor-pointer hover:text-blue-700 break-all" data-copy="${escapeHtml(v)}" title="Click to copy">${escapeHtml(v)}</div>`).join('')
+            : `<span class="text-slate-400 italic">${escapeHtml(row.compare.cloudflare.status)}</span>`;
+
+          return `
+            <div class="space-y-1.5 font-mono text-[11px]">
+              <div class="bg-blue-50/50 border border-blue-100 rounded px-2 py-1">
+                <span class="font-sans text-[10px] font-semibold uppercase text-blue-700 mr-1.5">Google:</span>
+                <div class="mt-0.5 space-y-0.5 text-slate-800">${gVals}</div>
+              </div>
+              <div class="bg-amber-50/50 border border-amber-100 rounded px-2 py-1">
+                <span class="font-sans text-[10px] font-semibold uppercase text-amber-700 mr-1.5">Cloudflare:</span>
+                <div class="mt-0.5 space-y-0.5 text-slate-800">${cVals}</div>
+              </div>
+            </div>
+          `;
+        }
+
+        if (row.status === 'NO DATA' || row.status === 'NXDOMAIN') {
+          const emptyMsg =
+            row.displayType === 'DMARC'
+              ? row.status === 'NXDOMAIN'
+                ? 'No DMARC record found (_dmarc does not exist)'
+                : 'No DMARC record found'
+              : row.status === 'NXDOMAIN'
+              ? 'Domain does not exist'
+              : 'No record found';
+
+          if (row.displayType === 'DMARC') {
+            const suggested = buildSuggestedDmarc(row.target);
+            return `
+              <div class="space-y-1.5">
+                <div class="text-slate-500">${escapeHtml(emptyMsg)}</div>
+                <div class="bg-indigo-50/70 border border-indigo-200 rounded-md p-2 space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">Suggested DMARC</span>
+                    <button
+                      type="button"
+                      class="copyable px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold transition-colors"
+                      data-copy="${escapeHtml(suggested)}"
+                      data-copy-label="Suggested DMARC for ${escapeHtml(row.target)}"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                  <div
+                    class="copyable font-mono text-[11px] text-indigo-950 break-all cursor-pointer hover:text-indigo-700 leading-relaxed"
+                    data-copy="${escapeHtml(suggested)}"
+                    data-copy-label="Suggested DMARC for ${escapeHtml(row.target)}"
+                    title="Click to copy suggested DMARC record"
+                  >
+                    ${escapeHtml(suggested)}
+                  </div>
+                </div>
+              </div>
+            `;
+          }
+
+          return `<span class="text-slate-400 italic">${escapeHtml(emptyMsg)}</span>`;
+        }
+
+        // Normal OK values
+        return `
+          <div class="font-mono text-[12px] text-slate-800 space-y-1">
+            ${row.values
+              .map(
+                (val) => `
+                  <div
+                    class="copyable cursor-pointer hover:text-blue-700 break-all transition-colors"
+                    data-copy="${escapeHtml(val)}"
+                    title="Click to copy value"
+                  >${escapeHtml(val)}</div>
+                `
+              )
+              .join('')}
+          </div>
+        `;
+      }
+
+      function renderResults() {
+        if (!dom.resultsBody) return;
+
+        const hasAny = state.results.length > 0;
+        if (dom.copyValuesBtn) dom.copyValuesBtn.disabled = !hasAny;
+        if (dom.exportCsvBtn) dom.exportCsvBtn.disabled = !hasAny;
+
+        if (!hasAny) {
+          dom.resultsBody.innerHTML = `
+            <tr>
+              <td colspan="5" class="px-4 py-10 text-center text-slate-500">
+                Enter domains or IPv4 addresses above and click <span class="font-semibold text-blue-600">Check DNS</span> to start a lookup.
+              </td>
+            </tr>
+          `;
+          return;
+        }
+
+        const filtered = getFilteredResults();
+        if (filtered.length === 0) {
+          dom.resultsBody.innerHTML = `
+            <tr>
+              <td colspan="5" class="px-4 py-8 text-center text-slate-500">
+                No records match the current filter.
+              </td>
+            </tr>
+          `;
+          return;
+        }
+
+        const html = filtered
+          .map((row, idx) => {
+            const nextRow = filtered[idx + 1];
+            const isLastInGroup = !nextRow || nextRow.target !== row.target;
+            const prevRow = filtered[idx - 1];
+            const isRepeatTarget = prevRow && prevRow.target === row.target;
+
+            const borderClass = isLastInGroup
+              ? 'border-b-2 border-slate-300/90'
+              : 'border-b border-dashed border-slate-200';
+
+            const padBottomClass = isLastInGroup ? 'pb-3.5' : 'pb-2';
+            const typeBadgeClass = TYPE_BADGE_CLASSES[row.displayType] || 'bg-slate-100 text-slate-700 border-slate-200';
+            const ttlText = row.ttl != null ? `${row.ttl}s` : '—';
+
+            return `
+              <tr class="${borderClass} hover:bg-blue-50/40 transition-colors align-top">
+                <td class="px-3.5 pt-2.5 ${padBottomClass} font-mono text-[12px] ${isRepeatTarget ? 'text-slate-400' : 'text-slate-900 font-medium'} break-all">
+                  <span
+                    class="copyable cursor-pointer hover:text-blue-600 transition-colors"
+                    data-copy="${escapeHtml(row.target)}"
+                    title="Click to copy target"
+                  >${escapeHtml(row.target)}</span>
+                </td>
+                <td class="px-3.5 pt-2.5 ${padBottomClass}">
+                  <span class="inline-flex items-center px-2 py-0.5 rounded border font-mono text-[10px] font-semibold ${typeBadgeClass}">
+                    ${escapeHtml(row.displayType)}
+                  </span>
+                </td>
+                <td class="px-3.5 pt-2.5 ${padBottomClass}">
+                  ${renderValueCell(row)}
+                </td>
+                <td class="px-3.5 pt-2.5 ${padBottomClass} font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                  ${escapeHtml(ttlText)}
+                </td>
+                <td class="px-3.5 pt-2.5 ${padBottomClass} text-right whitespace-nowrap">
+                  ${renderStatusBadges(row)}
+                </td>
+              </tr>
+            `;
+          })
+          .join('');
+
+        dom.resultsBody.innerHTML = html;
+      }
+
+      /* =====================================================================
+       * Copy Values & Export CSV
+       * ===================================================================== */
+
+      function copyFilteredValues() {
+        const filtered = getFilteredResults();
+        const lines = [];
+        for (const row of filtered) {
+          if (row.values && row.values.length > 0) {
+            for (const v of row.values) {
+              lines.push(`${row.target}\t${row.displayType}\t${v}`);
+            }
+          }
+        }
+        if (lines.length === 0) {
+          showToast('No resolved values to copy');
+          return;
+        }
+        copyToClipboard(lines.join('\n'), `${lines.length} value${lines.length === 1 ? '' : 's'}`);
+      }
+
+      function csvEscape(val) {
+        const str = String(val == null ? '' : val);
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+
+      function exportCsv() {
+        const filtered = getFilteredResults();
+        if (filtered.length === 0) {
+          showToast('No results to export');
+          return;
+        }
+
+        const header = ['Domain / IP', 'Type', 'DNS Records / Value', 'TTL', 'Status', 'DNSSEC', 'Diff'];
+        const rows = filtered.map((row) => [
+          row.target,
+          row.displayType,
+          row.values && row.values.length ? row.values.join(' | ') : (row.error || ''),
+          row.ttl != null ? row.ttl : '',
+          row.status,
+          row.dnssec ? 'Yes' : 'No',
+          row.diff ? 'Yes' : 'No'
+        ]);
+
+        const csvContent = [header, ...rows].map((r) => r.map(csvEscape).join(',')).join('\r\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const typeSlug = state.selectedType === 'A_DMARC' ? 'a-dmarc' : state.selectedType.toLowerCase();
+        a.href = url;
+        a.download = `bulk-dns-watch-${typeSlug}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast('Exported CSV');
+      }
+
+      /* =====================================================================
+       * Record Pill Selection Styling
+       * ===================================================================== */
+
+      function updateRecordPills(activeType) {
+        state.selectedType = activeType;
+        if (!dom.recordTypeGroup) return;
+        const pills = dom.recordTypeGroup.querySelectorAll('.record-pill');
+        pills.forEach((btn) => {
+          const type = btn.getAttribute('data-type');
+          const isActive = type === activeType;
+          btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+
+          // Reset classes
+          btn.className = 'record-pill px-2.5 py-1 rounded-md border text-xs font-mono transition-all';
+
+          if (isActive) {
+            if (type === 'A_DMARC') {
+              btn.className += ' font-semibold bg-gradient-to-r from-purple-600 to-indigo-600 text-white border-transparent shadow-sm';
+            } else {
+              btn.className += ' font-semibold bg-gradient-to-r from-blue-600 to-indigo-600 text-white border-transparent shadow-sm';
+            }
+          } else {
+            if (type === 'A_DMARC') {
+              btn.className += ' font-medium bg-purple-50/60 text-purple-700 border-purple-200 hover:border-purple-400 hover:bg-purple-100/70';
+            } else {
+              btn.className += ' font-medium bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:bg-blue-50/70 hover:text-blue-700';
+            }
+          }
+        });
+      }
+
+      /* =====================================================================
+       * Event Listeners & Initialization
+       * ===================================================================== */
+
+      on(dom.domainInput, 'input', () => {
+        updateTargetCounter();
+        showLookupNotice('');
+      });
+
+      on(dom.domainInput, 'keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          runBulkScan();
+        }
+      });
+
+      on(dom.recordTypeGroup, 'click', (e) => {
+        const btn = e.target.closest('.record-pill');
+        if (!btn) return;
+        const type = btn.getAttribute('data-type');
+        if (type) {
+          updateRecordPills(type);
+        }
+      });
+
+      on(dom.checkDnsBtn, 'click', () => {
+        runBulkScan();
+      });
+
+      on(dom.stopBtn, 'click', () => {
+        stopScan();
+      });
+
+      on(dom.clearBtn, 'click', () => {
+        if (state.isRunning) {
+          stopScan();
+        }
+        if (dom.domainInput) dom.domainInput.value = '';
+        if (dom.searchInput) dom.searchInput.value = '';
+        if (dom.statusFilter) dom.statusFilter.value = 'ALL';
+        state.results = [];
+        showLookupNotice('');
+        updateProgress(0, 1);
+        updateTargetCounter();
+        renderResults();
+      });
+
+      on(dom.searchInput, 'input', () => {
+        renderResults();
+      });
+
+      on(dom.statusFilter, 'change', () => {
+        renderResults();
+      });
+
+      on(dom.copyValuesBtn, 'click', () => {
+        copyFilteredValues();
+      });
+
+      on(dom.exportCsvBtn, 'click', () => {
+        exportCsv();
+      });
+
+      on(dom.resultsBody, 'click', (e) => {
+        const target = e.target.closest('.copyable');
+        if (!target) return;
+        const value = target.getAttribute('data-copy');
+        if (value == null) return;
+        const label = target.getAttribute('data-copy-label') || value;
+        copyToClipboard(value, label.length > 48 ? `${label.slice(0, 45)}...` : label);
+      });
+
+      // Initialize UI state on load
+      updateTargetCounter();
+      updateRecordPills(state.selectedType);
+    })();
+  </script>
+</body>
+</html>
