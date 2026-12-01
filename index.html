@@ -278,9 +278,7 @@
             <button type="button" data-type="A+DMARC" class="record-pill special-combo px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-blue-50 text-blue-700 border-blue-200 hover:border-blue-400 hover:bg-blue-100/70">
               A + NS + DMARC
             </button>
-            <button type="button" data-type="DNSBL" class="record-pill px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-white text-slate-700 border-slate-200 hover:border-red-300 hover:bg-red-50/50">
-              DNSBL
-            </button>
+  
           </div>
 
           <!-- Resolver + Action Buttons -->
@@ -397,7 +395,7 @@
           <tbody id="resultsTbody" class="divide-y divide-slate-100 text-xs">
             <tr>
               <td colspan="5" class="py-10 px-4 text-center text-slate-400 text-xs">
-                Enter domains or IPv4 addresses above and click <span class="font-bold text-slate-600">Check DNS</span>.
+                Enter domains or IPv4 addresses above and click <span class="font-bold text-red-600">Check DNS</span>.
               </td>
             </tr>
           </tbody>
@@ -432,7 +430,7 @@
         </span>
         <div>
           <p class="text-xs font-bold text-slate-900">Auto-Clean Complete</p>
-          <p class="text-[11px] text-slate-600 mt-0.5">History cleared and cache cleared.</p>
+          <p class="text-[11px] text-slate-600 mt-0.5">History cleared and cache cleared</p>
         </div>
       </div>
       <button
@@ -457,6 +455,7 @@
         activeController: null,
         results: [],
         dnsblCache: new Map(),
+        domainDnsblCache: new Map(),
         renderScheduled: false
       };
 
@@ -713,6 +712,34 @@
           return labels.length === 3;
         }
         return false;
+      }
+
+      function getBaseDomain(domain) {
+        if (!domain || isValidIPv4(domain)) return '';
+        const labels = domain.split('.').filter(Boolean);
+        if (labels.length <= 2) return labels.join('.');
+        const lastTwo = labels.slice(-2).join('.');
+        if (TWO_LEVEL_SUFFIXES.has(lastTwo)) {
+          return labels.slice(-3).join('.');
+        }
+        return labels.slice(-2).join('.');
+      }
+
+      function stripUnderscoreHost(domain) {
+        if (!domain || isValidIPv4(domain)) return '';
+        const labels = domain.split('.').filter(Boolean);
+        let lastUnderscoreIdx = -1;
+        for (let i = 0; i < labels.length; i++) {
+          if (labels[i].startsWith('_')) {
+            lastUnderscoreIdx = i;
+          }
+        }
+        if (lastUnderscoreIdx >= 0) {
+          const rest = labels.slice(lastUnderscoreIdx + 1);
+          if (rest.length >= 2) return rest.join('.');
+          return getBaseDomain(domain);
+        }
+        return labels.join('.');
       }
 
       function updateTargetCounter() {
@@ -990,7 +1017,7 @@
       }
 
       /* =====================================================================
-       * DNSBL Blacklist Checking & Zero-Storage Memory Cleanup
+       * DNSBL Blacklist Checking (IPv4 & Domain) & Zero-Storage Cleanup
        * ===================================================================== */
       const ACTIVE_DNSBL_ZONES = [
         { name: 'Spamhaus ZEN', zone: 'zen.spamhaus.org' },
@@ -1000,8 +1027,42 @@
         { name: 'Suomispam', zone: 'bl.suomispam.net' }
       ];
 
+      const ACTIVE_DOMAIN_DNSBL_ZONES = [
+        {
+          name: 'Spamhaus DBL',
+          zone: 'dbl.spamhaus.org',
+          validPattern: /^127\.0\.1\.([2-9]|[1-9]\d|1\d\d)$/
+        },
+        {
+          name: 'SURBL',
+          zone: 'multi.surbl.org',
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        },
+        {
+          name: 'URIBL',
+          zone: 'multi.uribl.com',
+          validPattern: /^127\.0\.0\.([2-9]|1[0-5])$/
+        },
+        {
+          name: 'SEM URI',
+          zone: 'uribl.spameatingmonkey.net',
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        },
+        {
+          name: 'NordSpam DBL',
+          zone: 'dbl.nordspam.com',
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        },
+        {
+          name: 'Suomispam DBL',
+          zone: 'dbl.suomispam.net',
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        }
+      ];
+
       function purgeBrowserStorageAndCache() {
         state.dnsblCache.clear();
+        state.domainDnsblCache.clear();
         try {
           if (window.localStorage) window.localStorage.clear();
         } catch (_) {}
@@ -1092,6 +1153,134 @@
         return pending;
       }
 
+      async function checkSingleDomainDnsblZone(host, zoneObj, outerSignal) {
+        const queryHost = `${host}.${zoneObj.zone}`;
+        const resolvers = ['alidns', 'cloudflare', 'google'];
+        let resolverBlocked = false;
+        let sawCleanNxdomain = false;
+
+        for (const resolver of resolvers) {
+          const res = await fetchSingleDoH(resolver, queryHost, 'A', outerSignal, { timeoutMs: 3000 });
+          if (!res || res.status === 'ERROR') continue;
+
+          if (res.status === 'OK' && Array.isArray(res.values)) {
+            const validHit = res.values.some((ip) => zoneObj.validPattern.test(String(ip).trim()));
+            if (validHit) {
+              return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
+            }
+            resolverBlocked = true;
+            continue;
+          }
+
+          if (res.status === 'NXDOMAIN' || res.status === 'NO DATA') {
+            sawCleanNxdomain = true;
+            if (
+              zoneObj.zone !== 'dbl.spamhaus.org' &&
+              zoneObj.zone !== 'multi.surbl.org' &&
+              zoneObj.zone !== 'multi.uribl.com'
+            ) {
+              return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+            }
+          }
+        }
+
+        if (sawCleanNxdomain) {
+          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+        }
+
+        return {
+          name: zoneObj.name,
+          state: resolverBlocked ? 'BLOCKED' : 'CLEAN',
+          listed: false,
+          blocked: resolverBlocked
+        };
+      }
+
+      function checkSingleHostDomainDnsbl(host, outerSignal) {
+        if (!host) return Promise.resolve(null);
+        if (state.domainDnsblCache.has(host)) {
+          return state.domainDnsblCache.get(host);
+        }
+
+        const pending = dnsblLimiter(async () => {
+          const checks = await Promise.all(
+            ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => checkSingleDomainDnsblZone(host, z, outerSignal))
+          );
+          const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
+          const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
+          return {
+            domain: host,
+            status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
+            listedOn,
+            restrictedZones,
+            checks
+          };
+        }).catch((err) => {
+          state.domainDnsblCache.delete(host);
+          throw err;
+        });
+
+        state.domainDnsblCache.set(host, pending);
+        return pending;
+      }
+
+      function checkDomainDnsbl(target, outerSignal) {
+        const cleanHost = stripUnderscoreHost(target);
+        const baseDomain = getBaseDomain(cleanHost || target);
+        if (!baseDomain) return Promise.resolve(null);
+
+        const hosts =
+          cleanHost && cleanHost !== baseDomain ? [cleanHost, baseDomain] : [baseDomain];
+
+        return Promise.all(hosts.map((h) => checkSingleHostDomainDnsbl(h, outerSignal))).then(
+          (results) => {
+            const listedSet = new Set();
+            const mergedChecks = ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => ({
+              name: z.name,
+              state: 'CLEAN',
+              listed: false,
+              blocked: false
+            }));
+
+            for (const res of results) {
+              if (!res) continue;
+              if (Array.isArray(res.listedOn)) {
+                res.listedOn.forEach((name) => listedSet.add(name));
+              }
+              if (Array.isArray(res.checks)) {
+                res.checks.forEach((c, idx) => {
+                  if (c.state === 'LISTED') {
+                    mergedChecks[idx] = { ...c };
+                  } else if (c.state === 'BLOCKED' && mergedChecks[idx].state !== 'LISTED') {
+                    mergedChecks[idx] = { ...c };
+                  }
+                });
+              }
+            }
+
+            const listedOn = Array.from(listedSet);
+            return {
+              domain: baseDomain,
+              status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
+              listedOn,
+              checks: mergedChecks
+            };
+          }
+        );
+      }
+
+      async function autoCheckRowDomainDnsbl(row, outerSignal) {
+        if (!row || row.isIp) return;
+        row.domainDnsbl = { domain: row.target, status: 'CHECKING', listedOn: [] };
+        scheduleRender();
+        try {
+          row.domainDnsbl = await checkDomainDnsbl(row.target, outerSignal);
+        } catch (_) {
+          row.domainDnsbl = null;
+        }
+        scheduleRender();
+      }
+
       async function autoCheckRowDnsbl(row, outerSignal) {
         if (!row) return;
         const ipsToCheck = [];
@@ -1146,6 +1335,7 @@
               ttls: [],
               ad: false,
               provider: null,
+              domainDnsbl: isIp ? null : { domain: target, status: 'CHECKING', listedOn: [] },
               ipDnsbl: {},
               isDiff: false,
               compareNote: '',
@@ -1164,6 +1354,7 @@
               ttls: [],
               ad: false,
               provider: null,
+              domainDnsbl: null,
               ipDnsbl: {},
               isDiff: false,
               compareNote: '',
@@ -1194,6 +1385,7 @@
               ttls: [],
               ad: false,
               provider: null,
+              domainDnsbl: { domain: target, status: 'CHECKING', listedOn: [] },
               ipDnsbl: {},
               isDiff: false,
               compareNote: '',
@@ -1216,6 +1408,9 @@
         for (const row of state.results) {
           if (row.status === 'CHECKING') {
             row.status = 'STOPPED';
+          }
+          if (row.domainDnsbl && row.domainDnsbl.status === 'CHECKING') {
+            row.domainDnsbl = null;
           }
           if (row.ipDnsbl) {
             for (const ip of Object.keys(row.ipDnsbl)) {
@@ -1262,6 +1457,12 @@
         const total = tasks.length;
         const workerLimiter = createLimiter(10);
         const backgroundDnsblTasks = [];
+
+        for (const row of tasks) {
+          if (!row.isIp) {
+            backgroundDnsblTasks.push(autoCheckRowDomainDnsbl(row, controller.signal));
+          }
+        }
 
         await Promise.all(
           tasks.map((row) =>
@@ -1356,7 +1557,10 @@
 
         // Release temporary lookup cache once rows are populated so zero cache lingers
         setTimeout(() => {
-          if (!state.isRunning) state.dnsblCache.clear();
+          if (!state.isRunning) {
+            state.dnsblCache.clear();
+            state.domainDnsblCache.clear();
+          }
         }, 4000);
 
         renderResultsTable();
@@ -1435,6 +1639,37 @@
               class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
             >Listed ▾</button>
             <span class="bl-detail inline-flex flex-wrap items-center gap-1">${detailChips}</span>
+          </span>
+        `;
+      }
+
+      function renderDomainDnsblBadge(blInfo) {
+        if (!blInfo) return '';
+        if (blInfo.status === 'CHECKING') {
+          return `<span title="Checking domain blacklists..." class="inline-block w-2 h-2 rounded-full bg-slate-300 animate-pulse shrink-0"></span>`;
+        }
+
+        if (blInfo.status === 'CLEAN') {
+          return `<span title="Domain Clean (not listed on domain blacklists)" class="inline-block w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-100 shrink-0"></span>`;
+        }
+
+        const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
+        const listedChips = checks
+          .filter((item) => item.state === 'LISTED')
+          .map(
+            (item) =>
+              `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
+          )
+          .join('');
+
+        return `
+          <span class="inline-flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              data-toggle-bl="true"
+              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
+            >Listed ▾</button>
+            <span class="bl-detail inline-flex flex-wrap items-center gap-1">${listedChips}</span>
           </span>
         `;
       }
@@ -1577,8 +1812,13 @@
 
         return state.results.filter((row) => {
           const blEntries = row.ipDnsbl ? Object.values(row.ipDnsbl) : [];
-          const hasListed = blEntries.some((b) => b && b.status === 'LISTED');
-          const hasClean = blEntries.length > 0 && blEntries.every((b) => b && b.status === 'CLEAN');
+          const domBl = row.domainDnsbl;
+          const hasIpListed = blEntries.some((b) => b && b.status === 'LISTED');
+          const hasDomListed = Boolean(domBl && domBl.status === 'LISTED');
+          const hasListed = hasIpListed || hasDomListed;
+          const hasIpClean = blEntries.length > 0 && blEntries.every((b) => b && b.status === 'CLEAN');
+          const hasDomClean = Boolean(domBl && domBl.status === 'CLEAN');
+          const hasClean = !hasListed && (hasIpClean || hasDomClean);
 
           if (statusVal === 'DIFF' && !row.isDiff) return false;
           if (statusVal === 'BL_LISTED' && !hasListed) return false;
@@ -1601,6 +1841,7 @@
             row.status,
             row.provider ? row.provider.name : '',
             row.values.join(' '),
+            domBl ? `${domBl.status} ${(domBl.listedOn || []).join(' ')}` : '',
             blEntries.map((b) => `${b.status} ${(b.listedOn || []).join(' ')}`).join(' ')
           ]
             .join(' ')
@@ -1655,6 +1896,11 @@
               ? renderInlineDnsblBadge(row.ipDnsbl[row.target])
               : '';
 
+          const domainBlBadge =
+            !row.isIp && isStartOfGroup && row.domainDnsbl
+              ? renderDomainDnsblBadge(row.domainDnsbl)
+              : '';
+
           const ttlText =
             Array.isArray(row.ttls) && row.ttls.length > 0 ? `${Math.min(...row.ttls)}s` : '—';
 
@@ -1667,6 +1913,7 @@
                     title="Click to copy"
                     class="${isStartOfGroup ? 'font-semibold text-slate-900' : 'text-slate-500'} cursor-pointer hover:text-red-600"
                   >${escapeHtml(row.target)}</span>
+                  ${domainBlBadge}
                   ${ptrBlBadge}
                 </div>
               </td>
@@ -1712,14 +1959,23 @@
         for (const r of rows) {
           const ttl = Array.isArray(r.ttls) && r.ttls.length > 0 ? Math.min(...r.ttls) : '';
           const provider = r.provider ? r.provider.name : '';
+          const blParts = [];
+          if (r.domainDnsbl && r.domainDnsbl.status !== 'CHECKING') {
+            blParts.push(
+              r.domainDnsbl.status === 'LISTED'
+                ? `${r.target}: Listed (${(r.domainDnsbl.listedOn || []).join('; ')})`
+                : `${r.target}: ${r.domainDnsbl.status}`
+            );
+          }
           const blEntries = r.ipDnsbl ? Object.values(r.ipDnsbl) : [];
-          const blSummary = blEntries
-            .map((b) =>
+          for (const b of blEntries) {
+            blParts.push(
               b.status === 'LISTED'
                 ? `${b.ip}: Listed (${(b.listedOn || []).join('; ')})`
                 : `${b.ip}: ${b.status}`
-            )
-            .join(' | ');
+            );
+          }
+          const blSummary = blParts.join(' | ');
 
           lines.push(
             [
