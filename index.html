@@ -205,7 +205,7 @@
           title="Zero disk/storage history. Memory & cache auto-clean every 1 hour and immediately on Clear."
           class="hidden sm:inline-flex items-center font-mono text-[10px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2.5 py-0.5"
         >
-          No-History · Auto-Clean 1h
+          No-History · Auto-Clean 60:00
         </span>
         <span
           id="headerTargetCount"
@@ -278,7 +278,6 @@
             <button type="button" data-type="A+DMARC" class="record-pill special-combo px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border transition-all bg-blue-50 text-blue-700 border-blue-200 hover:border-blue-400 hover:bg-blue-100/70">
               A + NS + DMARC
             </button>
-  
           </div>
 
           <!-- Resolver + Action Buttons -->
@@ -288,7 +287,8 @@
               aria-label="DNS Resolver"
               class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/25 focus:border-blue-600"
             >
-              <option value="google" selected>Google (8.8.8.8)</option>
+              <option value="auto" selected>Google + Cloudflare (Auto)</option>
+              <option value="google">Google (8.8.8.8)</option>
               <option value="cloudflare">Cloudflare (1.1.1.1)</option>
               <option value="compare">Compare Both</option>
             </select>
@@ -389,13 +389,13 @@
               <th class="py-2.5 px-3 w-[10%]">Type</th>
               <th class="py-2.5 px-3 w-[38%]">DNS Records / Value</th>
               <th class="py-2.5 px-3 w-[8%]">TTL</th>
-              <th class="py-2.5 px-4 w-[18%]">Status / Provider </th>
+              <th class="py-2.5 px-4 w-[18%]">Status / Provider</th>
             </tr>
           </thead>
           <tbody id="resultsTbody" class="divide-y divide-slate-100 text-xs">
             <tr>
               <td colspan="5" class="py-10 px-4 text-center text-slate-400 text-xs">
-                Enter domains or IPv4 addresses above and click <span class="font-bold text-red-600">Check DNS</span>.
+                Enter domains or IPv4 addresses above and click <span class="font-bold text-slate-600">Check DNS</span>.
               </td>
             </tr>
           </tbody>
@@ -430,7 +430,7 @@
         </span>
         <div>
           <p class="text-xs font-bold text-slate-900">Auto-Clean Complete</p>
-          <p class="text-[11px] text-slate-600 mt-0.5">History cleared and cache cleared</p>
+          <p class="text-[11px] text-slate-600 mt-0.5">History cleared and cache cleared.</p>
         </div>
       </div>
       <button
@@ -456,10 +456,14 @@
         results: [],
         dnsblCache: new Map(),
         domainDnsblCache: new Map(),
+        canaryCache: new Map(),
+        providerCache: new Map(),
+        networkCalcCache: new Map(),
         renderScheduled: false
       };
 
       const dom = {
+        autoCleanBadge: document.getElementById('autoCleanBadge'),
         headerTargetCount: document.getElementById('headerTargetCount'),
         domainInput: document.getElementById('domainInput'),
         lookupNotice: document.getElementById('lookupNotice'),
@@ -576,7 +580,7 @@
           });
       }
 
-      const dnsblLimiter = createLimiter(12);
+      const dnsblQueryLimiter = createLimiter(32);
 
       function scheduleRender() {
         if (state.renderScheduled) return;
@@ -759,7 +763,7 @@
       }
 
       /* =====================================================================
-       * DNS-over-HTTPS (DoH) Client & CNAME-Chasing Engine
+       * DNS-over-HTTPS (DoH) Client (JSON + RFC 8484 Wireformat) & CNAME Engine
        * ===================================================================== */
       const RECORD_TYPE_CODES = {
         A: 1,
@@ -773,18 +777,66 @@
         CAA: 257
       };
 
+      const FRESH_ECS_SUBNETS = ['1.1.1.0/24', '8.8.8.0/24', '9.9.9.0/24', '208.67.222.0/24'];
+      let ecsCounter = 0;
+      function nextFreshEcs() {
+        const subnet = FRESH_ECS_SUBNETS[ecsCounter % FRESH_ECS_SUBNETS.length];
+        ecsCounter++;
+        return subnet;
+      }
+
+      // RFC / draft-vixie-dnsext-dns0x20 QNAME case randomization to bypass case-sensitive
+      // recursive/edge caches while remaining 100% RFC 4343 compliant with authoritative NS.
+      function randomizeDnsCase(qname) {
+        return String(qname || '')
+          .split('')
+          .map((ch) => {
+            if (ch >= 'a' && ch <= 'z') {
+              return Math.random() < 0.5 ? ch.toUpperCase() : ch;
+            }
+            return ch;
+          })
+          .join('');
+      }
+
       function cleanRecordData(type, rawData) {
         let val = String(rawData == null ? '' : rawData).trim();
         if (type === 'TXT' || type === 'DMARC') {
-          // Join multi-chunk quoted TXT strings (e.g. "v=DKIM1; ""p=MIGf...")
           if (val.startsWith('"') && val.endsWith('"')) {
             val = val.slice(1, -1).replace(/"\s*"/g, '');
           }
-          val = val.replace(/\\"/g, '"');
+          val = val.replace(/\\"/g, '"').trim();
         } else if (type === 'NS' || type === 'CNAME' || type === 'PTR' || type === 'MX') {
-          val = val.replace(/\.$/, '');
+          val = val.replace(/\.$/, '').trim();
         }
         return val;
+      }
+
+      function normalizeRecordSet(queryType, values, ttls) {
+        const seen = new Set();
+        const pairs = [];
+        for (let i = 0; i < values.length; i++) {
+          const v = values[i];
+          const key = queryType === 'TXT' || queryType === 'DMARC' ? v : v.toLowerCase();
+          if (v && !seen.has(key)) {
+            seen.add(key);
+            pairs.push({ val: v, ttl: ttls[i] });
+          }
+        }
+        if (queryType === 'MX') {
+          pairs.sort((a, b) => {
+            const pa = parseInt(a.val.split(/\s+/)[0], 10);
+            const pb = parseInt(b.val.split(/\s+/)[0], 10);
+            if (!Number.isNaN(pa) && !Number.isNaN(pb) && pa !== pb) return pa - pb;
+            return a.val.localeCompare(b.val);
+          });
+        } else if (queryType === 'NS' || queryType === 'A' || queryType === 'AAAA') {
+          pairs.sort((a, b) => a.val.localeCompare(b.val, undefined, { numeric: true }));
+        }
+        return {
+          values: pairs.map((p) => p.val),
+          ttls: pairs.map((p) => p.ttl)
+        };
       }
 
       function stripDmarcPrefix(domain) {
@@ -796,17 +848,333 @@
         return `v=DMARC1; p=reject; sp=reject; aspf=r; adkim=s; rua=mailto:dmarcreports@${cleanDomain}; ruf=mailto:dmarcfailures@${cleanDomain}; fo=1;`;
       }
 
+      function encodeDnsWireQuery(qname, qtypeCode, cd = false) {
+        const labels = String(qname).replace(/\.$/, '').split('.').filter(Boolean);
+        let qnameLen = 1;
+        for (const lbl of labels) {
+          qnameLen += 1 + lbl.length;
+        }
+        const buf = new Uint8Array(12 + qnameLen + 4);
+        const view = new DataView(buf.buffer);
+        view.setUint16(0, 0x0000); // ID 0
+        view.setUint16(2, cd ? 0x0110 : 0x0100); // RD=1 (+ CD=1 when requested)
+        view.setUint16(4, 1);      // QDCOUNT = 1
+
+        let offset = 12;
+        for (const lbl of labels) {
+          buf[offset++] = lbl.length;
+          for (let i = 0; i < lbl.length; i++) {
+            buf[offset++] = lbl.charCodeAt(i);
+          }
+        }
+        buf[offset++] = 0;
+        view.setUint16(offset, qtypeCode);
+        view.setUint16(offset + 2, 1); // QCLASS = IN
+
+        let binary = '';
+        for (let i = 0; i < buf.length; i++) {
+          binary += String.fromCharCode(buf[i]);
+        }
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+
+      function readDnsWireName(bytes, startOffset) {
+        const labels = [];
+        let offset = startOffset;
+        let nextOffset = -1;
+        let jumps = 0;
+
+        while (offset < bytes.length && jumps < 16) {
+          const len = bytes[offset];
+          if (len === 0) {
+            if (nextOffset === -1) nextOffset = offset + 1;
+            break;
+          }
+          if ((len & 0xc0) === 0xc0) {
+            if (offset + 1 >= bytes.length) break;
+            if (nextOffset === -1) nextOffset = offset + 2;
+            offset = ((len & 0x3f) << 8) | bytes[offset + 1];
+            jumps++;
+            continue;
+          }
+          offset++;
+          if (offset + len > bytes.length) break;
+          let label = '';
+          for (let i = 0; i < len; i++) {
+            label += String.fromCharCode(bytes[offset + i]);
+          }
+          labels.push(label);
+          offset += len;
+        }
+
+        if (nextOffset === -1) nextOffset = offset;
+        return { name: labels.join('.'), nextOffset };
+      }
+
+      function formatIpv6FromBytes(bytes, offset) {
+        const groups = [];
+        for (let i = 0; i < 16; i += 2) {
+          const word = ((bytes[offset + i] << 8) | bytes[offset + i + 1]).toString(16);
+          groups.push(word);
+        }
+        // Compress longest run of zero groups per RFC 5952
+        let bestStart = -1;
+        let bestLen = 0;
+        let curStart = -1;
+        let curLen = 0;
+        for (let i = 0; i < 8; i++) {
+          if (groups[i] === '0') {
+            if (curStart === -1) curStart = i;
+            curLen++;
+            if (curLen > bestLen) {
+              bestStart = curStart;
+              bestLen = curLen;
+            }
+          } else {
+            curStart = -1;
+            curLen = 0;
+          }
+        }
+        if (bestLen > 1) {
+          const left = groups.slice(0, bestStart).join(':');
+          const right = groups.slice(bestStart + bestLen).join(':');
+          return `${left}::${right}`;
+        }
+        return groups.join(':');
+      }
+
+      function decodeDnsWireResponse(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        if (bytes.length < 12) return { rcode: -1, ad: false, answers: [] };
+        const view = new DataView(arrayBuffer);
+        const flags = view.getUint16(2);
+        const rcode = flags & 0x000f;
+        const ad = Boolean(flags & 0x0020);
+        const qdcount = view.getUint16(4);
+        const ancount = view.getUint16(6);
+
+        let offset = 12;
+        for (let i = 0; i < qdcount; i++) {
+          offset = readDnsWireName(bytes, offset).nextOffset + 4;
+        }
+
+        const answers = [];
+        for (let i = 0; i < ancount && offset + 10 <= bytes.length; i++) {
+          offset = readDnsWireName(bytes, offset).nextOffset;
+          if (offset + 10 > bytes.length) break;
+          const rtype = view.getUint16(offset);
+          const ttl = view.getUint32(offset + 4);
+          const rdlen = view.getUint16(offset + 8);
+          offset += 10;
+          if (offset + rdlen > bytes.length) break;
+
+          let data = '';
+          if (rtype === 1 && rdlen === 4) {
+            data = `${bytes[offset]}.${bytes[offset + 1]}.${bytes[offset + 2]}.${bytes[offset + 3]}`;
+          } else if (rtype === 28 && rdlen === 16) {
+            data = formatIpv6FromBytes(bytes, offset);
+          } else if (rtype === 2 || rtype === 5 || rtype === 12) {
+            data = readDnsWireName(bytes, offset).name;
+          } else if (rtype === 15 && rdlen >= 3) {
+            const pref = view.getUint16(offset);
+            const exch = readDnsWireName(bytes, offset + 2).name;
+            data = `${pref} ${exch}`;
+          } else if (rtype === 16) {
+            let p = offset;
+            const end = offset + rdlen;
+            const chunks = [];
+            while (p < end) {
+              const txtLen = bytes[p++];
+              if (p + txtLen > end) break;
+              const slice = bytes.subarray(p, p + txtLen);
+              chunks.push(new TextDecoder('utf-8', { fatal: false }).decode(slice));
+              p += txtLen;
+            }
+            data = chunks.join('');
+          } else if (rtype === 6 && rdlen >= 22) {
+            const mnameInfo = readDnsWireName(bytes, offset);
+            const rnameInfo = readDnsWireName(bytes, mnameInfo.nextOffset);
+            const sOff = rnameInfo.nextOffset;
+            if (sOff + 20 <= offset + rdlen) {
+              const serial = view.getUint32(sOff);
+              const refresh = view.getUint32(sOff + 4);
+              const retry = view.getUint32(sOff + 8);
+              const expire = view.getUint32(sOff + 12);
+              const minimum = view.getUint32(sOff + 16);
+              data = `${mnameInfo.name} ${rnameInfo.name} ${serial} ${refresh} ${retry} ${expire} ${minimum}`;
+            }
+          } else if (rtype === 257 && rdlen >= 2) {
+            const caaFlags = bytes[offset];
+            const tagLen = bytes[offset + 1];
+            if (offset + 2 + tagLen <= offset + rdlen) {
+              const tag = new TextDecoder().decode(bytes.subarray(offset + 2, offset + 2 + tagLen));
+              const val = new TextDecoder().decode(
+                bytes.subarray(offset + 2 + tagLen, offset + rdlen)
+              );
+              data = `${caaFlags} ${tag} "${val}"`;
+            }
+          }
+
+          if (data) {
+            answers.push({ type: rtype, TTL: ttl, data });
+          }
+          offset += rdlen;
+        }
+        return { rcode, ad, answers };
+      }
+
+      const WIRE_DOH_ENDPOINTS = {
+        quad9raw: 'https://dns10.quad9.net/dns-query',
+        controld: 'https://freedns.controld.com/p0',
+        wikimedia: 'https://wikimedia-dns.org/dns-query',
+        aanet: 'https://dns.aa.net.uk/dns-query',
+        libredns: 'https://doh.libredns.gr/dns-query',
+        freifunk: 'https://doh.ffmuc.net/dns-query',
+        cznic: 'https://odvr.nic.cz/doh',
+        digitale: 'https://dns.digitale-gesellschaft.ch/dns-query'
+      };
+
+      async function fetchWireDoH(endpointUrl, qname, queryType, outerSignal, opts = {}) {
+        const wireType = queryType === 'DMARC' ? 'TXT' : queryType;
+        const expectedCode = RECORD_TYPE_CODES[wireType] || 1;
+        const timeoutMs = opts.timeoutMs || 3400;
+        // Default CD=1 (Checking Disabled) so domains undergoing NS/registrar transfers resolve immediately like DNSWatch
+        const useCd = opts.cd !== undefined ? Boolean(opts.cd) : true;
+        const encoded = encodeDnsWireQuery(qname, expectedCode, useCd);
+        const url = `${endpointUrl}?dns=${encoded}`;
+        const timeoutController = new AbortController();
+        const abortHandler = () => timeoutController.abort();
+        if (outerSignal) {
+          if (outerSignal.aborted) {
+            return { status: 'ERROR', values: [], ttls: [], ad: false, error: 'Aborted' };
+          }
+          outerSignal.addEventListener('abort', abortHandler, { once: true });
+        }
+        const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+
+        try {
+          const response = await fetch(url, {
+            method: 'GET',
+            headers: { Accept: 'application/dns-message' },
+            signal: timeoutController.signal,
+            cache: 'no-store'
+          });
+          if (!response.ok) {
+            return { status: 'ERROR', values: [], ttls: [], ad: false, error: `HTTP ${response.status}` };
+          }
+          const buf = await response.arrayBuffer();
+          const decoded = decodeDnsWireResponse(buf);
+          if (decoded.rcode === 3) {
+            return { status: 'NXDOMAIN', values: [], ttls: [], ad: decoded.ad };
+          }
+          if (decoded.rcode === 2 && !opts.cd) {
+            return fetchWireDoH(endpointUrl, qname, queryType, outerSignal, { ...opts, cd: true });
+          }
+          if (decoded.rcode !== 0) {
+            return { status: 'ERROR', values: [], ttls: [], ad: decoded.ad, error: `RCODE ${decoded.rcode}` };
+          }
+
+          const matched = [];
+          const ttls = [];
+          const cnames = [];
+          for (const ans of decoded.answers) {
+            if (ans.type === RECORD_TYPE_CODES.CNAME) {
+              cnames.push({ target: cleanRecordData('CNAME', ans.data), ttl: ans.TTL });
+            }
+            if (ans.type === expectedCode) {
+              const cleaned = cleanRecordData(queryType, ans.data);
+              if (queryType === 'DMARC') {
+                if (/^v=DMARC1\b/i.test(cleaned)) {
+                  matched.push(cleaned);
+                  ttls.push(ans.TTL);
+                }
+              } else if (cleaned) {
+                matched.push(cleaned);
+                ttls.push(ans.TTL);
+              }
+            }
+          }
+
+          const cnameChain = cnames.map((c) => c.target).filter(Boolean);
+
+          if (matched.length > 0) {
+            const norm = normalizeRecordSet(queryType, matched, ttls);
+            return {
+              status: 'OK',
+              values: norm.values,
+              ttls: norm.ttls,
+              ad: decoded.ad,
+              cnameChain: wireType !== 'CNAME' ? cnameChain : []
+            };
+          }
+
+          if (cnames.length > 0 && wireType !== 'CNAME') {
+            const depth = opts.depth || 0;
+            if (depth < 4) {
+              const nextTarget = cnames[cnames.length - 1].target;
+              if (nextTarget && nextTarget.toLowerCase() !== qname.toLowerCase()) {
+                const chased = await fetchWireDoH(endpointUrl, nextTarget, queryType, outerSignal, {
+                  ...opts,
+                  depth: depth + 1
+                });
+                if (chased && chased.status === 'OK') {
+                  const fullChain = [
+                    ...cnameChain,
+                    ...(Array.isArray(chased.cnameChain) ? chased.cnameChain : [])
+                  ];
+                  return {
+                    ...chased,
+                    cnameChain: Array.from(new Set(fullChain))
+                  };
+                }
+              }
+            }
+            if (queryType !== 'DMARC') {
+              return {
+                status: 'OK',
+                values: cnames.map((c) => `CNAME → ${c.target}`),
+                ttls: cnames.map((c) => c.ttl),
+                ad: decoded.ad,
+                cnameChain: []
+              };
+            }
+          }
+
+          return { status: 'NO DATA', values: [], ttls: [], ad: decoded.ad };
+        } catch (err) {
+          return {
+            status: 'ERROR',
+            values: [],
+            ttls: [],
+            ad: false,
+            error: err && err.name === 'AbortError' ? 'Timeout' : 'Network error'
+          };
+        } finally {
+          clearTimeout(timer);
+          if (outerSignal) outerSignal.removeEventListener('abort', abortHandler);
+        }
+      }
+
       async function fetchSingleDoH(resolverKey, qname, queryType, outerSignal, opts = {}) {
+        if (WIRE_DOH_ENDPOINTS[resolverKey]) {
+          return fetchWireDoH(WIRE_DOH_ENDPOINTS[resolverKey], qname, queryType, outerSignal, opts);
+        }
+
         const wireType = queryType === 'DMARC' ? 'TXT' : queryType;
         const expectedCode = RECORD_TYPE_CODES[wireType];
-        const timeoutMs = opts.timeoutMs || 7500;
-        const cdFlag = opts.cd ? '&cd=1' : '';
-        const params = `name=${encodeURIComponent(qname)}&type=${encodeURIComponent(wireType)}${cdFlag}`;
+        const timeoutMs = opts.timeoutMs || 5500;
+        const useCd = opts.cd !== undefined ? Boolean(opts.cd) : resolverKey === 'google';
+        const cdFlag = useCd ? '&cd=1' : '';
+        const ecsFlag = opts.ecs ? `&edns_client_subnet=${encodeURIComponent(opts.ecs)}` : '';
+        const params = `name=${encodeURIComponent(qname)}&type=${encodeURIComponent(wireType)}${cdFlag}${ecsFlag}`;
 
         let url = '';
         const headers = {};
         if (resolverKey === 'cloudflare') {
           url = `https://cloudflare-dns.com/dns-query?${params}`;
+          headers.Accept = 'application/dns-json';
+        } else if (resolverKey === 'dnssb') {
+          url = `https://doh.dns.sb/dns-query?${params}`;
           headers.Accept = 'application/dns-json';
         } else if (resolverKey === 'alidns') {
           url = `https://dns.alidns.com/resolve?${params}`;
@@ -851,8 +1219,7 @@
             return { status: 'NXDOMAIN', values: [], ttls: [], ad };
           }
 
-          if (rcode === 2 && !opts.cd) {
-            // Retry once with DNSSEC Checking Disabled (cd=1) on SERVFAIL
+          if (rcode === 2 && !useCd) {
             return fetchSingleDoH(resolverKey, qname, queryType, outerSignal, { ...opts, cd: true });
           }
 
@@ -891,22 +1258,37 @@
             }
           }
 
+          const cnameChain = cnames.map((c) => c.target).filter(Boolean);
+
           if (matched.length > 0) {
-            return { status: 'OK', values: matched, ttls, ad };
+            const norm = normalizeRecordSet(queryType, matched, ttls);
+            return {
+              status: 'OK',
+              values: norm.values,
+              ttls: norm.ttls,
+              ad,
+              cnameChain: wireType !== 'CNAME' ? cnameChain : []
+            };
           }
 
-          // If only a CNAME was returned and we weren't specifically asking for CNAME, chase it
           if (cnames.length > 0 && wireType !== 'CNAME') {
             const depth = opts.depth || 0;
-            if (depth < 3) {
+            if (depth < 4) {
               const nextTarget = cnames[cnames.length - 1].target;
-              if (nextTarget && nextTarget !== qname) {
+              if (nextTarget && nextTarget.toLowerCase() !== qname.toLowerCase()) {
                 const chased = await fetchSingleDoH(resolverKey, nextTarget, queryType, outerSignal, {
                   ...opts,
                   depth: depth + 1
                 });
                 if (chased && chased.status === 'OK') {
-                  return chased;
+                  const fullChain = [
+                    ...cnameChain,
+                    ...(Array.isArray(chased.cnameChain) ? chased.cnameChain : [])
+                  ];
+                  return {
+                    ...chased,
+                    cnameChain: Array.from(new Set(fullChain))
+                  };
                 }
               }
             }
@@ -915,7 +1297,8 @@
                 status: 'OK',
                 values: cnames.map((c) => `CNAME → ${c.target}`),
                 ttls: cnames.map((c) => c.ttl),
-                ad
+                ad,
+                cnameChain: []
               };
             }
           }
@@ -937,14 +1320,309 @@
         }
       }
 
+      // Server-side DNS lookup API (independent from browser DoH caches, resolves live from backend)
+      function fetchNetworkCalcRaw(qname, outerSignal) {
+        const key = String(qname || '').toLowerCase();
+        if (!key) return Promise.resolve(null);
+        if (state.networkCalcCache.has(key)) {
+          return state.networkCalcCache.get(key);
+        }
+
+        const timeoutController = new AbortController();
+        const abortHandler = () => timeoutController.abort();
+        if (outerSignal) {
+          if (outerSignal.aborted) return Promise.resolve(null);
+          outerSignal.addEventListener('abort', abortHandler, { once: true });
+        }
+        const timer = setTimeout(() => timeoutController.abort(), 3600);
+
+        const pending = fetch(`https://networkcalc.com/api/dns/lookup/${encodeURIComponent(key)}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: timeoutController.signal,
+          cache: 'no-store'
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+          .finally(() => {
+            clearTimeout(timer);
+            if (outerSignal) outerSignal.removeEventListener('abort', abortHandler);
+          });
+
+        state.networkCalcCache.set(key, pending);
+        return pending;
+      }
+
+      async function fetchNetworkCalcDns(qname, queryType, outerSignal) {
+        const supported = ['A', 'NS', 'MX', 'TXT', 'DMARC', 'SOA', 'CNAME'];
+        if (!supported.includes(queryType)) {
+          return { status: 'ERROR', values: [], ttls: [], ad: false };
+        }
+        const json = await fetchNetworkCalcRaw(qname, outerSignal);
+        if (!json || json.status !== 'OK' || !json.records) {
+          return { status: 'ERROR', values: [], ttls: [], ad: false };
+        }
+
+        const recs = json.records;
+        const values = [];
+        const ttls = [];
+
+        if (queryType === 'A' && Array.isArray(recs.A)) {
+          for (const item of recs.A) {
+            if (item && item.address && isValidIPv4(item.address)) {
+              values.push(item.address.trim());
+              ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+            }
+          }
+        } else if (queryType === 'NS' && Array.isArray(recs.NS)) {
+          for (const item of recs.NS) {
+            const ns = typeof item === 'string' ? item : item && item.nameserver;
+            if (ns) {
+              values.push(cleanRecordData('NS', ns));
+              ttls.push(typeof item.ttl === 'number' ? item.ttl : 1800);
+            }
+          }
+        } else if (queryType === 'MX' && Array.isArray(recs.MX)) {
+          for (const item of recs.MX) {
+            if (item && item.exchange) {
+              const exch = cleanRecordData('MX', item.exchange);
+              if (exch) {
+                const prio = typeof item.priority === 'number' ? item.priority : 10;
+                values.push(`${prio} ${exch}`);
+                ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+              }
+            }
+          }
+        } else if ((queryType === 'TXT' || queryType === 'DMARC') && Array.isArray(recs.TXT)) {
+          for (const item of recs.TXT) {
+            const txt = cleanRecordData(queryType, typeof item === 'string' ? item : item && item.txt);
+            if (queryType === 'DMARC') {
+              if (/^v=DMARC1\b/i.test(txt)) {
+                values.push(txt);
+                ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+              }
+            } else if (txt) {
+              values.push(txt);
+              ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+            }
+          }
+        } else if (queryType === 'SOA' && Array.isArray(recs.SOA)) {
+          for (const item of recs.SOA) {
+            if (item && item.nameserver) {
+              const mname = cleanRecordData('NS', item.nameserver);
+              const rname = cleanRecordData('NS', item.hostmaster || '');
+              values.push(
+                `${mname} ${rname} ${item.serial || 0} ${item.refresh || 0} ${item.retry || 0} ${item.expire || 0} ${item.minimum || 0}`.trim()
+              );
+              ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+            }
+          }
+        } else if (queryType === 'CNAME' && Array.isArray(recs.CNAME)) {
+          for (const item of recs.CNAME) {
+            const target = typeof item === 'string' ? item : item && (item.address || item.target || item.cname);
+            if (target) {
+              values.push(cleanRecordData('CNAME', target));
+              ttls.push(typeof item.ttl === 'number' ? item.ttl : 300);
+            }
+          }
+        }
+
+        if (values.length > 0) {
+          const norm = normalizeRecordSet(queryType, values, ttls);
+          return {
+            status: 'OK',
+            values: norm.values,
+            ttls: norm.ttls,
+            ad: false,
+            cnameChain: [],
+            isServerOracle: true
+          };
+        }
+
+        return { status: 'NO DATA', values: [], ttls: [], ad: false };
+      }
+
+      // Multi-resolver authoritative consensus engine:
+      // 1. Queries Google (8.8.8.8 CD=1 + rotated ECS), Cloudflare (1.1.1.1), and Quad9 Unfiltered (dns10 CD=1) in parallel.
+      // 2. If all responding resolvers agree -> returns immediately.
+      // 3. If resolvers disagree (stale recursive cache vs newly updated DNS) or miss -> queries server-side NetworkCalc API,
+      //    Control D, Wikimedia & AA.net, and selects the freshest authoritative answer instead of letting stale caches outvote it.
+      function collectSecondaryResolvers(qname, queryType, outerSignal) {
+        const wireBackups = ['controld', 'wikimedia', 'aanet'];
+        const randomizedName = randomizeDnsCase(qname);
+        return Promise.all([
+          fetchNetworkCalcDns(qname, queryType, outerSignal),
+          ...wireBackups.map((key) =>
+            fetchSingleDoH(key, randomizedName, queryType, outerSignal, {
+              timeoutMs: 3200,
+              cd: true
+            }).catch(() => ({ status: 'ERROR', values: [], ttls: [], ad: false }))
+          )
+        ]);
+      }
+
+      function normalizeAnswerSignature(res) {
+        if (!res || res.status !== 'OK' || !Array.isArray(res.values)) return '';
+        return [...res.values]
+          .map((v) => String(v).trim().toLowerCase())
+          .sort()
+          .join('|');
+      }
+
+      function isFreshAuthoritativeTtl(ttl) {
+        const standardTtls = [60, 120, 300, 600, 900, 1200, 1800, 3600, 7200, 14400, 28800, 43200, 86400];
+        return standardTtls.some((std) => ttl === std || ttl === std - 1 || ttl === std - 2);
+      }
+
+      function pickFreshestAuthoritativeResult(candidates) {
+        const okList = candidates.filter(
+          (c) => c && c.status === 'OK' && Array.isArray(c.values) && c.values.length > 0
+        );
+        if (okList.length === 0) return null;
+        if (okList.length === 1) return okList[0];
+
+        const groups = new Map();
+        for (const item of okList) {
+          const sig = normalizeAnswerSignature(item);
+          const maxTtl =
+            Array.isArray(item.ttls) && item.ttls.length > 0 ? Math.max(...item.ttls) : 0;
+          const freshHit = isFreshAuthoritativeTtl(maxTtl);
+          // Score favors live server-side lookup & freshly fetched standard-TTL records over ticked-down stale caches
+          const freshnessBonus = (item.isServerOracle ? 2.5 : 0) + (freshHit ? 1.5 : 0);
+
+          if (!groups.has(sig)) {
+            groups.set(sig, { score: 0, maxTtl: -1, best: item });
+          }
+          const entry = groups.get(sig);
+          entry.score += 1 + freshnessBonus;
+          if (maxTtl > entry.maxTtl) {
+            entry.maxTtl = maxTtl;
+            entry.best = item;
+          }
+        }
+
+        let winner = null;
+        for (const entry of groups.values()) {
+          if (
+            !winner ||
+            entry.score > winner.score ||
+            (entry.score === winner.score && entry.maxTtl > winner.maxTtl)
+          ) {
+            winner = entry;
+          }
+        }
+        return winner ? winner.best : okList[0];
+      }
+
+      async function fetchAutoDualResolver(qname, queryType, outerSignal) {
+        const [gRes, cRes, q9Res] = await Promise.all([
+          fetchSingleDoH('google', randomizeDnsCase(qname), queryType, outerSignal, {
+            timeoutMs: 4200,
+            cd: true,
+            ecs: nextFreshEcs()
+          }),
+          fetchSingleDoH('cloudflare', qname, queryType, outerSignal, {
+            timeoutMs: 4200
+          }),
+          fetchSingleDoH('quad9raw', randomizeDnsCase(qname), queryType, outerSignal, {
+            timeoutMs: 3600,
+            cd: true
+          })
+        ]);
+
+        if (outerSignal && outerSignal.aborted) {
+          return gRes;
+        }
+
+        const primaryCandidates = [gRes, cRes, q9Res].filter(
+          (r) => r && r.status === 'OK' && Array.isArray(r.values) && r.values.length > 0
+        );
+
+        if (primaryCandidates.length > 0) {
+          const uniqueSigs = new Set(primaryCandidates.map((r) => normalizeAnswerSignature(r)));
+          // If at least 2 primary resolvers agree and none disagree -> instant return
+          if (uniqueSigs.size === 1 && primaryCandidates.length >= 2) {
+            return pickFreshestAuthoritativeResult(primaryCandidates);
+          }
+
+          // Either only 1 resolver returned OK (others had stale NXDOMAIN/SERVFAIL) OR resolvers disagree ->
+          // cross-check server-side NetworkCalc + Control D + Wikimedia + AA.net to get the true live record!
+          const extra = await collectSecondaryResolvers(qname, queryType, outerSignal);
+          const best = pickFreshestAuthoritativeResult([...primaryCandidates, ...extra]);
+          if (best) return best;
+          return primaryCandidates[0];
+        }
+
+        // None of Google, Cloudflare, or Quad9 returned OK -> check server-side NetworkCalc & secondary resolvers
+        const extra = await collectSecondaryResolvers(qname, queryType, outerSignal);
+        const secondaryOk = pickFreshestAuthoritativeResult(extra);
+        if (secondaryOk) return secondaryOk;
+
+        if (gRes.status === 'NO DATA') return gRes;
+        if (cRes.status === 'NO DATA') return cRes;
+        if (q9Res.status === 'NO DATA') return q9Res;
+        if (gRes.status === 'NXDOMAIN') return gRes;
+        if (cRes.status === 'NXDOMAIN') return cRes;
+        return gRes;
+      }
+
       async function fetchWithFallback(primaryResolver, qname, queryType, outerSignal) {
-        const primary = await fetchSingleDoH(primaryResolver, qname, queryType, outerSignal);
-        if (primary.status !== 'ERROR' || (outerSignal && outerSignal.aborted)) {
+        const qPrimary = primaryResolver === 'google' ? randomizeDnsCase(qname) : qname;
+        const primary = await fetchSingleDoH(primaryResolver, qPrimary, queryType, outerSignal, {
+          timeoutMs: 4500,
+          cd: primaryResolver === 'google',
+          ecs: primaryResolver === 'google' ? nextFreshEcs() : undefined
+        });
+        if (primary.status === 'OK' || (outerSignal && outerSignal.aborted)) {
           return primary;
         }
         const secondaryResolver = primaryResolver === 'cloudflare' ? 'google' : 'cloudflare';
-        const fallback = await fetchSingleDoH(secondaryResolver, qname, queryType, outerSignal);
-        return fallback.status !== 'ERROR' ? fallback : primary;
+        const qSecondary = secondaryResolver === 'google' ? randomizeDnsCase(qname) : qname;
+        const fallback = await fetchSingleDoH(secondaryResolver, qSecondary, queryType, outerSignal, {
+          timeoutMs: 4500,
+          cd: secondaryResolver === 'google',
+          ecs: secondaryResolver === 'google' ? nextFreshEcs() : undefined
+        });
+        if (fallback.status === 'OK') {
+          return fallback;
+        }
+        return primary.status !== 'ERROR' ? primary : fallback;
+      }
+
+      async function verifyDmarcDeep(resolverMode, target, initialRes, outerSignal) {
+        if (!initialRes || initialRes.status === 'OK') return initialRes;
+        const cleanDomain = stripDmarcPrefix(target);
+        const qname = `_dmarc.${cleanDomain}`;
+
+        // Verify whether the root domain exists so we don't mislabel a missing _dmarc label as NXDOMAIN
+        if (initialRes.status === 'NXDOMAIN') {
+          const rootCheck = await fetchAutoDualResolver(cleanDomain, 'NS', outerSignal);
+          if (rootCheck && (rootCheck.status === 'OK' || rootCheck.status === 'NO DATA')) {
+            initialRes = { ...initialRes, status: 'NO DATA' };
+          }
+        }
+
+        // Check for common misplaced DMARC locations (_dmarc.domain.com.domain.com or root @ TXT)
+        const [doubleSuffixRes, rootTxtRes] = await Promise.all([
+          fetchAutoDualResolver(`_dmarc.${cleanDomain}.${cleanDomain}`, 'DMARC', outerSignal),
+          fetchAutoDualResolver(cleanDomain, 'DMARC', outerSignal)
+        ]);
+
+        if (doubleSuffixRes && doubleSuffixRes.status === 'OK' && doubleSuffixRes.values.length > 0) {
+          return {
+            ...initialRes,
+            misplacedNote: `Found misplaced record at _dmarc.${cleanDomain}.${cleanDomain} — change Host to "_dmarc": ${doubleSuffixRes.values[0]}`
+          };
+        }
+
+        if (rootTxtRes && rootTxtRes.status === 'OK' && rootTxtRes.values.length > 0) {
+          return {
+            ...initialRes,
+            misplacedNote: `Found DMARC published on root "@" instead of "_dmarc": ${rootTxtRes.values[0]}`
+          };
+        }
+
+        return initialRes;
       }
 
       async function resolveQuery(resolverMode, target, displayType, outerSignal) {
@@ -955,59 +1633,163 @@
             ? `_dmarc.${stripDmarcPrefix(target)}`
             : target;
 
+        let result;
         if (resolverMode === 'compare') {
           const [gRes, cRes] = await Promise.all([
-            fetchSingleDoH('google', qname, displayType, outerSignal),
-            fetchSingleDoH('cloudflare', qname, displayType, outerSignal)
+            fetchSingleDoH('google', randomizeDnsCase(qname), displayType, outerSignal, {
+              timeoutMs: 4500,
+              ecs: nextFreshEcs()
+            }),
+            fetchSingleDoH('cloudflare', qname, displayType, outerSignal, { timeoutMs: 4500 })
           ]);
 
-          const gNorm = [...gRes.values].sort().join('|');
-          const cNorm = [...cRes.values].sort().join('|');
+          const gNorm = normalizeAnswerSignature(gRes);
+          const cNorm = normalizeAnswerSignature(cRes);
           const isDiff = gRes.status !== cRes.status || gNorm !== cNorm;
-          const chosen = gRes.status === 'OK' ? gRes : cRes.status === 'OK' ? cRes : gRes;
+          let chosen = gRes.status === 'OK' ? gRes : cRes.status === 'OK' ? cRes : gRes;
 
-          return {
+          if (isDiff && gRes.status === 'OK' && cRes.status === 'OK') {
+            const extra = await collectSecondaryResolvers(qname, displayType, outerSignal);
+            const majority = pickFreshestAuthoritativeResult([gRes, cRes, ...extra]);
+            if (majority) chosen = majority;
+          }
+
+          result = {
             ...chosen,
             isDiff,
             compareNote: isDiff
-              ? `8.8.8.8: ${gRes.status} (${gRes.values.length}) · 1.1.1.1: ${cRes.status} (${cRes.values.length})`
+              ? `8.8.8.8: ${gRes.status} (${gRes.values.join(', ') || 'none'}) · 1.1.1.1: ${cRes.status} (${cRes.values.join(', ') || 'none'})`
               : ''
           };
+        } else if (resolverMode === 'auto') {
+          result = await fetchAutoDualResolver(qname, displayType, outerSignal);
+        } else {
+          result = await fetchWithFallback(resolverMode, qname, displayType, outerSignal);
         }
 
-        return fetchWithFallback(resolverMode, qname, displayType, outerSignal);
+        if (displayType === 'DMARC' && result && result.status !== 'OK') {
+          result = await verifyDmarcDeep(resolverMode, target, result, outerSignal);
+        }
+
+        // If NS is queried on a subdomain and returns NO DATA, walk up to the zone apex (like DNSWatch)
+        if (displayType === 'NS' && result && result.status === 'NO DATA' && !isRootDomain(target)) {
+          const apexDomain = getBaseDomain(stripUnderscoreHost(target) || target);
+          if (apexDomain && apexDomain !== target) {
+            const apexNs = await fetchAutoDualResolver(apexDomain, 'NS', outerSignal);
+            if (apexNs && apexNs.status === 'OK') {
+              result = apexNs;
+            }
+          }
+        }
+
+        // If any non-DMARC query returns NXDOMAIN on a subdomain/host, verify whether the apex domain exists
+        if (
+          displayType !== 'DMARC' &&
+          displayType !== 'PTR' &&
+          result &&
+          result.status === 'NXDOMAIN' &&
+          !isRootDomain(target)
+        ) {
+          const apexDomain = getBaseDomain(stripUnderscoreHost(target) || target);
+          if (apexDomain && apexDomain !== target) {
+            const apexCheck = await fetchAutoDualResolver(apexDomain, 'NS', outerSignal);
+            if (apexCheck && (apexCheck.status === 'OK' || apexCheck.status === 'NO DATA')) {
+              result = { ...result, status: 'NO DATA' };
+            }
+          }
+        }
+
+        return result;
       }
 
       /* =====================================================================
-       * DNS Provider Detection (from NS Records)
+       * DNS Provider Detection (from NS Records & PTR Hostnames)
        * ===================================================================== */
       const NS_PROVIDERS = [
-        { pattern: /\.cloudflare\.com$/i, name: 'Cloudflare', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.cloudflare\.(com|net)$/i, name: 'Cloudflare', style: 'bg-orange-50 text-orange-700 border-orange-200' },
         { pattern: /\.awsdns-\d+\./i, name: 'AWS Route 53', style: 'bg-amber-50 text-amber-800 border-amber-200' },
-        { pattern: /\.domaincontrol\.com$/i, name: 'GoDaddy', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-        { pattern: /\.(registrar-servers|namecheaphosting)\.com$/i, name: 'Namecheap', style: 'bg-rose-50 text-rose-700 border-rose-200' },
+        { pattern: /\.(domaincontrol|secureserver)\.com$/i, name: 'GoDaddy', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        { pattern: /\.(registrar-servers|namecheaphosting|namecheap)\.com$/i, name: 'Namecheap', style: 'bg-rose-50 text-rose-700 border-rose-200' },
         { pattern: /\.googledomains\.com$|\.ns-cloud-[a-z0-9]+\.googledomains\.com$/i, name: 'Google Cloud DNS', style: 'bg-blue-50 text-blue-700 border-blue-200' },
         { pattern: /\.azure-dns\.(com|net|org|info)$/i, name: 'Azure DNS', style: 'bg-sky-50 text-sky-700 border-sky-200' },
         { pattern: /\.digitalocean\.com$/i, name: 'DigitalOcean', style: 'bg-blue-50 text-blue-700 border-blue-200' },
-        { pattern: /\.dns-parking\.com$|\.hostinger\./i, name: 'Hostinger', style: 'bg-purple-50 text-purple-700 border-purple-200' },
+        { pattern: /\.(dns-parking|hostinger)\.(com|net|in|co\.uk)$/i, name: 'Hostinger', style: 'bg-purple-50 text-purple-700 border-purple-200' },
         { pattern: /\.bluehost\.com$/i, name: 'Bluehost', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.hostgator\.com$/i, name: 'HostGator', style: 'bg-amber-50 text-amber-800 border-amber-200' },
         { pattern: /\.siteground\.net$/i, name: 'SiteGround', style: 'bg-amber-50 text-amber-700 border-amber-200' },
         { pattern: /\.dreamhost\.com$/i, name: 'DreamHost', style: 'bg-sky-50 text-sky-700 border-sky-200' },
         { pattern: /\.vercel-dns\.com$/i, name: 'Vercel', style: 'bg-slate-100 text-slate-800 border-slate-300' },
         { pattern: /\.netlify\.com$/i, name: 'Netlify', style: 'bg-teal-50 text-teal-700 border-teal-200' },
         { pattern: /\.porkbun\.com$/i, name: 'Porkbun', style: 'bg-pink-50 text-pink-700 border-pink-200' },
         { pattern: /\.ui-dns\.(com|org|de|biz)$/i, name: 'IONOS', style: 'bg-blue-50 text-blue-700 border-blue-200' },
-        { pattern: /\.ovh\.(net|ca)$/i, name: 'OVH', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-        { pattern: /\.hetzner\.(com|de)$/i, name: 'Hetzner', style: 'bg-red-50 text-red-700 border-red-200' },
+        { pattern: /\.(ovh\.(net|ca)|anycast\.me)$/i, name: 'OVH', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.(hetzner\.(com|de)|your-server\.de)$/i, name: 'Hetzner', style: 'bg-red-50 text-red-700 border-red-200' },
         { pattern: /\.name\.com$/i, name: 'Name.com', style: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
-        { pattern: /\.dynadot\.com$/i, name: 'Dynadot', style: 'bg-sky-50 text-sky-700 border-sky-200' }
+        { pattern: /\.(dynadot\.com|dyna-ns\.net)$/i, name: 'Dynadot', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.dnsowl\.com$/i, name: 'NameSilo', style: 'bg-teal-50 text-teal-700 border-teal-200' },
+        { pattern: /\.spaceship\.net$/i, name: 'Spaceship', style: 'bg-violet-50 text-violet-700 border-violet-200' },
+        { pattern: /\.name-services\.com$/i, name: 'Enom', style: 'bg-slate-100 text-slate-700 border-slate-300' },
+        { pattern: /\.(worldnic|register)\.com$/i, name: 'Network Solutions', style: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+        { pattern: /\.sav\.com$/i, name: 'Sav', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.gandi\.net$/i, name: 'Gandi', style: 'bg-amber-50 text-amber-800 border-amber-200' },
+        { pattern: /\.hover\.com$/i, name: 'Hover', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.squarespacedns\.com$/i, name: 'Squarespace', style: 'bg-slate-100 text-slate-800 border-slate-300' },
+        { pattern: /\.wixdns\.net$/i, name: 'Wix', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.dnspod\.(net|com)$/i, name: 'DNSPod', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.(alidns|hichina)\.com$/i, name: 'Alibaba Cloud', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.(linode|akam)\.net$|\.linode\.com$/i, name: 'Akamai / Linode', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        { pattern: /\.vultr\.com$/i, name: 'Vultr', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.nsone\.net$/i, name: 'NS1', style: 'bg-purple-50 text-purple-700 border-purple-200' },
+        { pattern: /\.dnsimple\.com$/i, name: 'DNSimple', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.bunny\.net$/i, name: 'Bunny DNS', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.fastly\.net$/i, name: 'Fastly', style: 'bg-rose-50 text-rose-700 border-rose-200' },
+        { pattern: /\.ultradns\.(com|net|org|co\.uk)$/i, name: 'UltraDNS', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.zoho(corp)?\.com$/i, name: 'Zoho', style: 'bg-amber-50 text-amber-800 border-amber-200' },
+        { pattern: /\.123-reg\.co\.uk$/i, name: '123 Reg', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.(sedoparking|bodis|parkingcrew|dsredirection|above|voodoo)\.(com|net)$/i, name: 'Parked Domain', style: 'bg-amber-50 text-amber-800 border-amber-200' }
+      ];
+
+      const PTR_PROVIDERS = [
+        { pattern: /\.amazonaws\.com$/i, name: 'AWS', style: 'bg-amber-50 text-amber-800 border-amber-200' },
+        { pattern: /\.(googleusercontent|1e100)\.com$/i, name: 'Google Cloud', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.cloudflare\.com$/i, name: 'Cloudflare', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.digitalocean\.com$/i, name: 'DigitalOcean', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.linodeusercontent\.com$/i, name: 'Akamai / Linode', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        { pattern: /\.vultr\.com$/i, name: 'Vultr', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.(your-server\.de|hetzner\.com)$/i, name: 'Hetzner', style: 'bg-red-50 text-red-700 border-red-200' },
+        { pattern: /\.(ovh\.(net|ca)|kimsufi\.com|soyoustart\.com)$/i, name: 'OVH', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.contaboserver\.net$/i, name: 'Contabo', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.(azure\.com|cloudapp\.net)$/i, name: 'Microsoft Azure', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.secureserver\.net$/i, name: 'GoDaddy', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+        { pattern: /\.hostinger\./i, name: 'Hostinger', style: 'bg-purple-50 text-purple-700 border-purple-200' }
       ];
 
       function detectDnsProvider(nsValues) {
         if (!Array.isArray(nsValues) || nsValues.length === 0) return null;
         for (const ns of nsValues) {
-          const clean = String(ns).replace(/\.$/, '').trim();
+          const clean = String(ns).replace(/\.$/, '').trim().toLowerCase();
           for (const entry of NS_PROVIDERS) {
+            if (entry.pattern.test(clean)) {
+              return { name: entry.name, style: entry.style };
+            }
+          }
+        }
+        const firstClean = String(nsValues[0]).replace(/\.$/, '').trim().toLowerCase();
+        const fallbackBase = getBaseDomain(firstClean);
+        if (fallbackBase) {
+          return {
+            name: fallbackBase,
+            style: 'bg-slate-100 text-slate-700 border-slate-200'
+          };
+        }
+        return null;
+      }
+
+      function detectPtrProvider(ptrValues) {
+        if (!Array.isArray(ptrValues) || ptrValues.length === 0) return null;
+        for (const ptr of ptrValues) {
+          const clean = String(ptr).replace(/\.$/, '').trim().toLowerCase();
+          for (const entry of PTR_PROVIDERS) {
             if (entry.pattern.test(clean)) {
               return { name: entry.name, style: entry.style };
             }
@@ -1016,53 +1798,161 @@
         return null;
       }
 
+      function resolveDomainProvider(resolverMode, target, outerSignal) {
+        const cleanHost = stripUnderscoreHost(target);
+        const baseDomain = getBaseDomain(cleanHost || target);
+        if (!baseDomain) return Promise.resolve(null);
+
+        if (state.providerCache.has(baseDomain)) {
+          return state.providerCache.get(baseDomain);
+        }
+
+        const pending = resolveQuery(resolverMode, baseDomain, 'NS', outerSignal)
+          .then((nsRes) => {
+            if (nsRes && nsRes.status === 'OK' && Array.isArray(nsRes.values)) {
+              return detectDnsProvider(nsRes.values);
+            }
+            return null;
+          })
+          .catch(() => null);
+
+        state.providerCache.set(baseDomain, pending);
+        return pending;
+      }
+
       /* =====================================================================
        * DNSBL Blacklist Checking (IPv4 & Domain) & Zero-Storage Cleanup
        * ===================================================================== */
       const ACTIVE_DNSBL_ZONES = [
-        { name: 'Spamhaus ZEN', zone: 'zen.spamhaus.org' },
-        { name: 'Barracuda', zone: 'b.barracudacentral.org' },
-        { name: 'SpamCop', zone: 'bl.spamcop.net' },
-        { name: 'RATS Spam', zone: 'spam.spamrats.com' },
-        { name: 'Suomispam', zone: 'bl.suomispam.net' }
+        {
+          name: 'Spamhaus ZEN',
+          zone: 'zen.spamhaus.org',
+          canary: '2.0.0.127.zen.spamhaus.org',
+          strictCanary: true,
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        },
+        {
+          name: 'Barracuda',
+          zone: 'b.barracudacentral.org',
+          canary: '2.0.0.127.b.barracudacentral.org',
+          strictCanary: false,
+          validPattern: /^127\.0\.0\.2$/
+        },
+        {
+          name: 'RATS Spam',
+          zone: 'spam.spamrats.com',
+          canary: '2.0.0.127.spam.spamrats.com',
+          strictCanary: true,
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        },
+        {
+          name: 'Suomispam',
+          zone: 'bl.suomispam.net',
+          canary: '2.0.0.127.bl.suomispam.net',
+          strictCanary: false,
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
+        }
       ];
 
       const ACTIVE_DOMAIN_DNSBL_ZONES = [
         {
           name: 'Spamhaus DBL',
           zone: 'dbl.spamhaus.org',
-          validPattern: /^127\.0\.1\.([2-9]|[1-9]\d|1\d\d)$/
+          canary: 'dbltest.com.dbl.spamhaus.org',
+          strictCanary: true,
+          validPattern: /^127\.0\.1\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
         },
         {
           name: 'SURBL',
           zone: 'multi.surbl.org',
+          canary: 'test.surbl.org.multi.surbl.org',
+          strictCanary: false,
           validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
         },
         {
           name: 'URIBL',
           zone: 'multi.uribl.com',
-          validPattern: /^127\.0\.0\.([2-9]|1[0-5])$/
+          canary: 'test.uribl.com.multi.uribl.com',
+          strictCanary: true,
+          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
         },
         {
           name: 'SEM URI',
           zone: 'uribl.spameatingmonkey.net',
+          canary: 'test.uribl.spameatingmonkey.net',
+          strictCanary: false,
           validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
         },
         {
           name: 'NordSpam DBL',
           zone: 'dbl.nordspam.com',
-          validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
-        },
-        {
-          name: 'Suomispam DBL',
-          zone: 'dbl.suomispam.net',
+          canary: '',
+          strictCanary: false,
           validPattern: /^127\.0\.0\.([2-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/
         }
       ];
 
+      const BARRACUDA_DOMAIN_ZONE = {
+        name: 'Barracuda',
+        zone: 'b.barracudacentral.org',
+        canary: '2.0.0.127.b.barracudacentral.org',
+        strictCanary: false,
+        validPattern: /^127\.0\.0\.2$/
+      };
+
+      // Dedicated non-anycast-rotating resolvers eligible for canary verification,
+      // plus high-throughput public anycast shards for catching positive LISTED hits.
+      const DNSBL_PROBES = [
+        { id: 'wikimedia', resolver: 'wikimedia', canVerifyClean: true },
+        { id: 'aanet', resolver: 'aanet', canVerifyClean: true },
+        { id: 'libredns', resolver: 'libredns', canVerifyClean: true },
+        { id: 'digitale', resolver: 'digitale', canVerifyClean: true },
+        { id: 'controld', resolver: 'controld', canVerifyClean: true },
+        { id: 'dnssb', resolver: 'dnssb', canVerifyClean: true },
+        { id: 'freifunk', resolver: 'freifunk', canVerifyClean: true },
+        { id: 'cznic', resolver: 'cznic', canVerifyClean: true },
+        { id: 'google-1', resolver: 'google', ecs: '1.1.1.0/24', canVerifyClean: false },
+        { id: 'google-2', resolver: 'google', ecs: '8.8.8.0/24', canVerifyClean: false },
+        { id: 'google-3', resolver: 'google', ecs: '9.9.9.0/24', canVerifyClean: false },
+        { id: 'google-4', resolver: 'google', ecs: '208.67.222.0/24', canVerifyClean: false }
+      ];
+
+      const FAST_DNSBL_PROBES = [
+        { id: 'google', resolver: 'google', canVerifyClean: true },
+        { id: 'cloudflare', resolver: 'cloudflare', canVerifyClean: true }
+      ];
+
+      function verifyCanaryForProbe(probe, zoneObj, outerSignal) {
+        if (!zoneObj.canary) return Promise.resolve(true);
+        const cacheKey = `${probe.id}:${zoneObj.zone}`;
+        if (state.canaryCache.has(cacheKey)) {
+          return state.canaryCache.get(cacheKey);
+        }
+
+        const pending = dnsblQueryLimiter(() =>
+          fetchSingleDoH(probe.resolver, zoneObj.canary, 'A', outerSignal, {
+            timeoutMs: 2600,
+            ecs: probe.ecs || undefined
+          })
+        )
+          .then((res) => {
+            if (res && res.status === 'OK' && Array.isArray(res.values)) {
+              return res.values.some((ip) => zoneObj.validPattern.test(String(ip).trim()));
+            }
+            return false;
+          })
+          .catch(() => false);
+
+        state.canaryCache.set(cacheKey, pending);
+        return pending;
+      }
+
       function purgeBrowserStorageAndCache() {
         state.dnsblCache.clear();
         state.domainDnsblCache.clear();
+        state.canaryCache.clear();
+        state.providerCache.clear();
+        state.networkCalcCache.clear();
         try {
           if (window.localStorage) window.localStorage.clear();
         } catch (_) {}
@@ -1078,52 +1968,78 @@
         } catch (_) {}
       }
 
-      async function checkSingleDnsblZone(ipv4, zoneObj, outerSignal) {
+      function evaluateDnsblZoneWithProbes(queryHost, zoneObj, probes, outerSignal) {
+        return new Promise((resolve) => {
+          let settled = false;
+          let pendingCount = probes.length;
+          let verifiedClean = false;
+          let sawBlocked = false;
+
+          const finish = (result) => {
+            if (!settled) {
+              settled = true;
+              resolve(result);
+            }
+          };
+
+          const checkAllDone = () => {
+            if (settled || pendingCount > 0) return;
+            if (verifiedClean) {
+              finish({ name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false });
+            } else if (sawBlocked || zoneObj.strictCanary) {
+              finish({ name: zoneObj.name, state: 'BLOCKED', listed: false, blocked: true });
+            } else {
+              finish({ name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false });
+            }
+          };
+
+          for (const probe of probes) {
+            dnsblQueryLimiter(() =>
+              fetchSingleDoH(probe.resolver, queryHost, 'A', outerSignal, {
+                timeoutMs: 2800,
+                ecs: probe.ecs || undefined
+              })
+            )
+              .then(async (res) => {
+                if (settled) return;
+                if (res && res.status === 'OK' && Array.isArray(res.values)) {
+                  const validHit = res.values.some((ip) =>
+                    zoneObj.validPattern.test(String(ip).trim())
+                  );
+                  if (validHit) {
+                    finish({ name: zoneObj.name, state: 'LISTED', listed: true, blocked: false });
+                    return;
+                  }
+                  sawBlocked = true;
+                } else if (res && (res.status === 'NXDOMAIN' || res.status === 'NO DATA')) {
+                  if (!zoneObj.strictCanary) {
+                    verifiedClean = true;
+                  } else if (probe.canVerifyClean) {
+                    const canaryOk = await verifyCanaryForProbe(probe, zoneObj, outerSignal);
+                    if (settled) return;
+                    if (canaryOk) {
+                      verifiedClean = true;
+                    } else {
+                      sawBlocked = true;
+                    }
+                  } else {
+                    sawBlocked = true;
+                  }
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                pendingCount--;
+                checkAllDone();
+              });
+          }
+        });
+      }
+
+      function checkSingleDnsblZone(ipv4, zoneObj, outerSignal) {
         const reversed = ipv4.trim().split('.').reverse().join('.');
         const queryHost = `${reversed}.${zoneObj.zone}`;
-        const resolvers = ['alidns', 'cloudflare', 'google'];
-        let resolverBlocked = false;
-        let sawCleanNxdomain = false;
-
-        for (const resolver of resolvers) {
-          const res = await fetchSingleDoH(resolver, queryHost, 'A', outerSignal, { timeoutMs: 3000 });
-          if (!res || res.status === 'ERROR') continue;
-
-          if (res.status === 'OK' && Array.isArray(res.values)) {
-            const hasBlockedCode = res.values.some(
-              (ip) => ip === '127.0.0.1' || ip.startsWith('127.255.')
-            );
-            if (hasBlockedCode) {
-              resolverBlocked = true;
-              continue;
-            }
-
-            const validHit = res.values.some(
-              (ip) => /^127\.\d+\.\d+\.\d+$/.test(ip) && ip !== '127.0.0.1' && !ip.startsWith('127.255.')
-            );
-            if (validHit) {
-              return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
-            }
-          }
-
-          if (res.status === 'NXDOMAIN') {
-            sawCleanNxdomain = true;
-            if (zoneObj.zone !== 'zen.spamhaus.org' && zoneObj.zone !== 'b.barracudacentral.org') {
-              return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-            }
-          }
-        }
-
-        if (sawCleanNxdomain) {
-          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-        }
-
-        return {
-          name: zoneObj.name,
-          state: resolverBlocked ? 'BLOCKED' : 'CLEAN',
-          listed: false,
-          blocked: resolverBlocked
-        };
+        return evaluateDnsblZoneWithProbes(queryHost, zoneObj, DNSBL_PROBES, outerSignal);
       }
 
       function checkIpDnsbl(ipv4, outerSignal) {
@@ -1131,69 +2047,27 @@
           return state.dnsblCache.get(ipv4);
         }
 
-        const pending = dnsblLimiter(async () => {
-          const checks = await Promise.all(
-            ACTIVE_DNSBL_ZONES.map((z) => checkSingleDnsblZone(ipv4, z, outerSignal))
-          );
-          const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
-          const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
-          return {
-            ip: ipv4,
-            status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
-            listedOn,
-            restrictedZones,
-            checks
-          };
-        }).catch((err) => {
-          state.dnsblCache.delete(ipv4);
-          throw err;
-        });
+        const pending = Promise.all(
+          ACTIVE_DNSBL_ZONES.map((z) => checkSingleDnsblZone(ipv4, z, outerSignal))
+        )
+          .then((checks) => {
+            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
+            const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
+            return {
+              ip: ipv4,
+              status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+              listedOn,
+              restrictedZones,
+              checks
+            };
+          })
+          .catch((err) => {
+            state.dnsblCache.delete(ipv4);
+            throw err;
+          });
 
         state.dnsblCache.set(ipv4, pending);
         return pending;
-      }
-
-      async function checkSingleDomainDnsblZone(host, zoneObj, outerSignal) {
-        const queryHost = `${host}.${zoneObj.zone}`;
-        const resolvers = ['alidns', 'cloudflare', 'google'];
-        let resolverBlocked = false;
-        let sawCleanNxdomain = false;
-
-        for (const resolver of resolvers) {
-          const res = await fetchSingleDoH(resolver, queryHost, 'A', outerSignal, { timeoutMs: 3000 });
-          if (!res || res.status === 'ERROR') continue;
-
-          if (res.status === 'OK' && Array.isArray(res.values)) {
-            const validHit = res.values.some((ip) => zoneObj.validPattern.test(String(ip).trim()));
-            if (validHit) {
-              return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
-            }
-            resolverBlocked = true;
-            continue;
-          }
-
-          if (res.status === 'NXDOMAIN' || res.status === 'NO DATA') {
-            sawCleanNxdomain = true;
-            if (
-              zoneObj.zone !== 'dbl.spamhaus.org' &&
-              zoneObj.zone !== 'multi.surbl.org' &&
-              zoneObj.zone !== 'multi.uribl.com'
-            ) {
-              return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-            }
-          }
-        }
-
-        if (sawCleanNxdomain) {
-          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
-        }
-
-        return {
-          name: zoneObj.name,
-          state: resolverBlocked ? 'BLOCKED' : 'CLEAN',
-          listed: false,
-          blocked: resolverBlocked
-        };
       }
 
       function checkSingleHostDomainDnsbl(host, outerSignal) {
@@ -1202,29 +2076,33 @@
           return state.domainDnsblCache.get(host);
         }
 
-        const pending = dnsblLimiter(async () => {
-          const checks = await Promise.all(
-            ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => checkSingleDomainDnsblZone(host, z, outerSignal))
-          );
-          const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
-          const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
-          return {
-            domain: host,
-            status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
-            listedOn,
-            restrictedZones,
-            checks
-          };
-        }).catch((err) => {
-          state.domainDnsblCache.delete(host);
-          throw err;
-        });
+        const pending = Promise.all(
+          ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => {
+            const queryHost = `${host}.${z.zone}`;
+            return evaluateDnsblZoneWithProbes(queryHost, z, DNSBL_PROBES, outerSignal);
+          })
+        )
+          .then((checks) => {
+            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
+            const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
+            return {
+              domain: host,
+              status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+              listedOn,
+              restrictedZones,
+              checks
+            };
+          })
+          .catch((err) => {
+            state.domainDnsblCache.delete(host);
+            throw err;
+          });
 
         state.domainDnsblCache.set(host, pending);
         return pending;
       }
 
-      function checkDomainDnsbl(target, outerSignal) {
+      function checkDomainDnsbl(target, outerSignal, knownIps = []) {
         const cleanHost = stripUnderscoreHost(target);
         const baseDomain = getBaseDomain(cleanHost || target);
         if (!baseDomain) return Promise.resolve(null);
@@ -1232,49 +2110,95 @@
         const hosts =
           cleanHost && cleanHost !== baseDomain ? [cleanHost, baseDomain] : [baseDomain];
 
-        return Promise.all(hosts.map((h) => checkSingleHostDomainDnsbl(h, outerSignal))).then(
-          (results) => {
-            const listedSet = new Set();
-            const mergedChecks = ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => ({
-              name: z.name,
-              state: 'CLEAN',
-              listed: false,
-              blocked: false
-            }));
+        const barracudaCheckPromise = (async () => {
+          let ips = Array.isArray(knownIps)
+            ? knownIps.filter((ip) => isValidIPv4(ip))
+            : [];
 
-            for (const res of results) {
-              if (!res) continue;
-              if (Array.isArray(res.listedOn)) {
-                res.listedOn.forEach((name) => listedSet.add(name));
-              }
-              if (Array.isArray(res.checks)) {
-                res.checks.forEach((c, idx) => {
-                  if (c.state === 'LISTED') {
-                    mergedChecks[idx] = { ...c };
-                  } else if (c.state === 'BLOCKED' && mergedChecks[idx].state !== 'LISTED') {
-                    mergedChecks[idx] = { ...c };
-                  }
-                });
-              }
+          if (ips.length === 0) {
+            const lookupHost = cleanHost || baseDomain;
+            const aRes = await fetchAutoDualResolver(lookupHost, 'A', outerSignal).catch(() => null);
+            if (aRes && aRes.status === 'OK' && Array.isArray(aRes.values)) {
+              ips = aRes.values.filter((ip) => isValidIPv4(ip));
             }
-
-            const listedOn = Array.from(listedSet);
-            return {
-              domain: baseDomain,
-              status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
-              listedOn,
-              checks: mergedChecks
-            };
           }
-        );
+
+          if (ips.length === 0) {
+            return { name: 'Barracuda', state: 'CLEAN', listed: false, blocked: false };
+          }
+
+          const ipChecks = await Promise.all(
+            ips.map((ip) => checkSingleDnsblZone(ip, BARRACUDA_DOMAIN_ZONE, outerSignal))
+          );
+
+          if (ipChecks.some((c) => c && c.listed)) {
+            return { name: 'Barracuda', state: 'LISTED', listed: true, blocked: false };
+          }
+          if (ipChecks.some((c) => c && c.blocked)) {
+            return { name: 'Barracuda', state: 'BLOCKED', listed: false, blocked: true };
+          }
+          return { name: 'Barracuda', state: 'CLEAN', listed: false, blocked: false };
+        })();
+
+        return Promise.all([
+          Promise.all(hosts.map((h) => checkSingleHostDomainDnsbl(h, outerSignal))),
+          barracudaCheckPromise
+        ]).then(([results, barracudaCheck]) => {
+          const listedSet = new Set();
+          const restrictedSet = new Set();
+          const mergedChecks = ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => ({
+            name: z.name,
+            state: 'CLEAN',
+            listed: false,
+            blocked: false
+          }));
+
+          for (const res of results) {
+            if (!res) continue;
+            if (Array.isArray(res.listedOn)) {
+              res.listedOn.forEach((name) => listedSet.add(name));
+            }
+            if (Array.isArray(res.restrictedZones)) {
+              res.restrictedZones.forEach((name) => restrictedSet.add(name));
+            }
+            if (Array.isArray(res.checks)) {
+              res.checks.forEach((c, idx) => {
+                if (c.state === 'LISTED') {
+                  mergedChecks[idx] = { ...c };
+                } else if (c.state === 'BLOCKED' && mergedChecks[idx].state !== 'LISTED') {
+                  mergedChecks[idx] = { ...c };
+                }
+              });
+            }
+          }
+
+          if (barracudaCheck) {
+            mergedChecks.push(barracudaCheck);
+            if (barracudaCheck.listed) {
+              listedSet.add(barracudaCheck.name);
+            } else if (barracudaCheck.blocked) {
+              restrictedSet.add(barracudaCheck.name);
+            }
+          }
+
+          const listedOn = Array.from(listedSet);
+          const restrictedZones = Array.from(restrictedSet).filter((n) => !listedSet.has(n));
+          return {
+            domain: baseDomain,
+            status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+            listedOn,
+            restrictedZones,
+            checks: mergedChecks
+          };
+        });
       }
 
-      async function autoCheckRowDomainDnsbl(row, outerSignal) {
+      async function autoCheckRowDomainDnsbl(row, outerSignal, knownIps = []) {
         if (!row || row.isIp) return;
         row.domainDnsbl = { domain: row.target, status: 'CHECKING', listedOn: [] };
         scheduleRender();
         try {
-          row.domainDnsbl = await checkDomainDnsbl(row.target, outerSignal);
+          row.domainDnsbl = await checkDomainDnsbl(row.target, outerSignal, knownIps);
         } catch (_) {
           row.domainDnsbl = null;
         }
@@ -1325,25 +2249,6 @@
         for (const target of targets) {
           const isIp = isValidIPv4(target);
 
-          if (selectedType === 'DNSBL') {
-            tasks.push({
-              target,
-              displayType: 'DNSBL',
-              isIp,
-              status: 'CHECKING',
-              values: [],
-              ttls: [],
-              ad: false,
-              provider: null,
-              domainDnsbl: isIp ? null : { domain: target, status: 'CHECKING', listedOn: [] },
-              ipDnsbl: {},
-              isDiff: false,
-              compareNote: '',
-              error: ''
-            });
-            continue;
-          }
-
           if (isIp) {
             tasks.push({
               target,
@@ -1358,6 +2263,9 @@
               ipDnsbl: {},
               isDiff: false,
               compareNote: '',
+              misplacedNote: '',
+              cnameChain: [],
+              resolvedVia: '',
               error: ''
             });
             continue;
@@ -1389,6 +2297,9 @@
               ipDnsbl: {},
               isDiff: false,
               compareNote: '',
+              misplacedNote: '',
+              cnameChain: [],
+              resolvedVia: '',
               error: ''
             });
           }
@@ -1439,7 +2350,7 @@
         }
 
         showLookupNotice('');
-        const resolverMode = dom.resolverSelect ? dom.resolverSelect.value : 'google';
+        const resolverMode = dom.resolverSelect ? dom.resolverSelect.value : 'auto';
         const tasks = buildLookupTasks(targets, state.selectedType);
 
         state.results = tasks;
@@ -1449,88 +2360,55 @@
 
         if (dom.checkDnsBtn) dom.checkDnsBtn.disabled = true;
         if (dom.stopBtn) dom.stopBtn.disabled = false;
-        if (dom.progressBar) dom.progressBar.style.width = '4%';
+        if (dom.progressBar) dom.progressBar.style.width = '6%';
 
         renderResultsTable();
 
         let completed = 0;
         const total = tasks.length;
-        const workerLimiter = createLimiter(10);
+        const workerLimiter = createLimiter(16);
         const backgroundDnsblTasks = [];
 
-        for (const row of tasks) {
-          if (!row.isIp) {
-            backgroundDnsblTasks.push(autoCheckRowDomainDnsbl(row, controller.signal));
-          }
-        }
-
+        // Step 1: Run primary DNS lookups first at full speed (Google + Cloudflare in parallel)
         await Promise.all(
           tasks.map((row) =>
             workerLimiter(async () => {
               if (controller.signal.aborted) return;
 
-              if (row.displayType === 'DNSBL') {
-                let ips = [];
-                if (row.isIp) {
-                  ips = [row.target];
-                } else {
-                  const aRes = await resolveQuery(resolverMode, row.target, 'A', controller.signal);
-                  if (controller.signal.aborted) return;
-                  if (aRes.status === 'OK') {
-                    ips = aRes.values.filter((v) => isValidIPv4(v));
-                  } else {
-                    row.status = aRes.status;
-                    row.error = aRes.error || '';
-                  }
+              const res = await resolveQuery(resolverMode, row.target, row.displayType, controller.signal);
+              if (controller.signal.aborted) return;
+
+              row.status = res.status;
+              row.values = res.values || [];
+              row.ttls = res.ttls || [];
+              row.ad = Boolean(res.ad);
+              row.isDiff = Boolean(res.isDiff);
+              row.compareNote = res.compareNote || '';
+              row.misplacedNote = res.misplacedNote || '';
+              row.cnameChain = Array.isArray(res.cnameChain) ? res.cnameChain : [];
+              row.resolvedVia = res.resolvedVia || '';
+              row.error = res.error || '';
+
+              if (row.displayType === 'NS' && row.status === 'OK') {
+                row.provider = detectDnsProvider(row.values);
+                const baseDom = getBaseDomain(stripUnderscoreHost(row.target) || row.target);
+                if (baseDom && row.provider) {
+                  state.providerCache.set(baseDom, Promise.resolve(row.provider));
                 }
-
-                if (ips.length > 0) {
-                  row.status = 'OK';
-                  row.values = ips;
-                  row.ipDnsbl = {};
-                  for (const ip of ips) {
-                    row.ipDnsbl[ip] = { ip, status: 'CHECKING', listedOn: [] };
-                  }
-                  scheduleRender();
-                  await Promise.all(
-                    ips.map(async (ip) => {
-                      try {
-                        row.ipDnsbl[ip] = await checkIpDnsbl(ip, controller.signal);
-                      } catch (_) {
-                        delete row.ipDnsbl[ip];
-                      }
-                    })
-                  );
-                } else if (row.status === 'CHECKING') {
-                  row.status = 'NO DATA';
-                }
-              } else {
-                const res = await resolveQuery(resolverMode, row.target, row.displayType, controller.signal);
-                if (controller.signal.aborted) return;
-
-                row.status = res.status;
-                row.values = res.values || [];
-                row.ttls = res.ttls || [];
-                row.ad = Boolean(res.ad);
-                row.isDiff = Boolean(res.isDiff);
-                row.compareNote = res.compareNote || '';
-                row.error = res.error || '';
-
-                if (row.displayType === 'NS' && row.status === 'OK') {
-                  row.provider = detectDnsProvider(row.values);
-                }
-
-                if (
-                  (row.displayType === 'A' && row.status === 'OK') ||
-                  (row.displayType === 'PTR' && row.isIp)
-                ) {
-                  backgroundDnsblTasks.push(autoCheckRowDnsbl(row, controller.signal));
+              } else if (row.displayType === 'PTR' && row.status === 'OK') {
+                row.provider = detectPtrProvider(row.values);
+              } else if (row.displayType === 'A' && row.status === 'OK') {
+                if (row.values.some((ip) => ip === '0.0.0.0' || ip === '127.0.0.1')) {
+                  row.provider = {
+                    name: 'Sinkhole IP',
+                    style: 'bg-amber-50 text-amber-800 border-amber-200'
+                  };
                 }
               }
 
               completed++;
               if (dom.progressBar && !controller.signal.aborted) {
-                const pct = Math.min(98, Math.round((completed / total) * 100));
+                const pct = Math.min(96, Math.round((completed / total) * 100));
                 dom.progressBar.style.width = `${pct}%`;
               }
               scheduleRender();
@@ -1538,8 +2416,61 @@
           )
         );
 
-        if (backgroundDnsblTasks.length > 0 && !controller.signal.aborted) {
-          await Promise.allSettled(backgroundDnsblTasks);
+        // Step 2: Resolve DNS Provider for any domain rows without NS & run Domain/IPv4 blacklist checks
+        if (!controller.signal.aborted) {
+          const seenDomains = new Set();
+          for (const row of tasks) {
+            if (!row.isIp && !seenDomains.has(row.target)) {
+              seenDomains.add(row.target);
+              const domainRows = tasks.filter((r) => r.target === row.target);
+              const existingProviderRow = domainRows.find((r) => r.provider);
+              const knownDomainIps = [];
+              for (const peer of domainRows) {
+                if (peer.displayType === 'A' && peer.status === 'OK' && Array.isArray(peer.values)) {
+                  for (const val of peer.values) {
+                    if (isValidIPv4(val) && !knownDomainIps.includes(val)) {
+                      knownDomainIps.push(val);
+                    }
+                  }
+                }
+              }
+
+              if (existingProviderRow && existingProviderRow.provider) {
+                for (const peer of domainRows) {
+                  peer.provider = existingProviderRow.provider;
+                }
+              } else {
+                backgroundDnsblTasks.push(
+                  resolveDomainProvider(resolverMode, row.target, controller.signal).then((prov) => {
+                    if (prov) {
+                      for (const peer of domainRows) {
+                        peer.provider = prov;
+                      }
+                      scheduleRender();
+                    }
+                  })
+                );
+              }
+
+              backgroundDnsblTasks.push(
+                autoCheckRowDomainDnsbl(row, controller.signal, knownDomainIps).then(() => {
+                  for (const peer of domainRows) {
+                    peer.domainDnsbl = row.domainDnsbl;
+                  }
+                })
+              );
+            }
+            if (
+              (row.displayType === 'A' && row.status === 'OK') ||
+              (row.displayType === 'PTR' && row.isIp)
+            ) {
+              backgroundDnsblTasks.push(autoCheckRowDnsbl(row, controller.signal));
+            }
+          }
+
+          if (backgroundDnsblTasks.length > 0) {
+            await Promise.allSettled(backgroundDnsblTasks);
+          }
         }
 
         state.isRunning = false;
@@ -1555,11 +2486,12 @@
           }, 450);
         }
 
-        // Release temporary lookup cache once rows are populated so zero cache lingers
         setTimeout(() => {
           if (!state.isRunning) {
             state.dnsblCache.clear();
             state.domainDnsblCache.clear();
+            state.providerCache.clear();
+            state.networkCalcCache.clear();
           }
         }, 4000);
 
@@ -1591,8 +2523,6 @@
             return 'bg-red-50 text-red-700 border-red-200';
           case 'PTR':
             return 'bg-emerald-50 text-emerald-700 border-emerald-200';
-          case 'DNSBL':
-            return 'bg-rose-50 text-rose-700 border-rose-200';
           default:
             return 'bg-slate-100 text-slate-700 border-slate-200';
         }
@@ -1611,7 +2541,7 @@
               return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
             }
             if (item.state === 'BLOCKED') {
-              return `<span title="Blocked on public DoH resolver" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-amber-50 text-amber-700 border border-amber-200"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>${escapeHtml(item.name)}</span>`;
+              return `<span title="Spamhaus blocks public DoH resolvers" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-amber-50 text-amber-700 border border-amber-200"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>${escapeHtml(item.name)} (DoH blocked)</span>`;
             }
             return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
           })
@@ -1623,7 +2553,7 @@
               <button
                 type="button"
                 data-toggle-bl="true"
-                title="Click to view Spamhaus ZEN, Barracuda, SpamCop, RATS & Suomispam status"
+                title="Click to view Spamhaus ZEN, Barracuda, RATS & Suomispam status"
                 class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer"
               >Clean ▸</button>
               <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">${detailChips}</span>
@@ -1631,29 +2561,28 @@
           `;
         }
 
-        return `
-          <span class="inline-flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              data-toggle-bl="true"
-              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
-            >Listed ▾</button>
-            <span class="bl-detail inline-flex flex-wrap items-center gap-1">${detailChips}</span>
-          </span>
-        `;
-      }
-
-      function renderDomainDnsblBadge(blInfo) {
-        if (!blInfo) return '';
-        if (blInfo.status === 'CHECKING') {
-          return `<span title="Checking domain blacklists..." class="inline-block w-2 h-2 rounded-full bg-slate-300 animate-pulse shrink-0"></span>`;
+        if (blInfo.status === 'PARTIAL') {
+          return `
+            <span class="inline-flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-toggle-bl="true"
+                title="Clean on Barracuda, RATS & Suomispam · Spamhaus blocks public DoH (click for details)"
+                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+              >Unverified ▸</button>
+              <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">
+                ${detailChips}
+                <a
+                  href="https://check.spamhaus.org/results?query=${encodeURIComponent(blInfo.ip)}"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-white text-blue-700 border border-blue-200 hover:bg-blue-50"
+                >Verify Spamhaus ↗</a>
+              </span>
+            </span>
+          `;
         }
 
-        if (blInfo.status === 'CLEAN') {
-          return `<span title="Domain Clean (not listed on domain blacklists)" class="inline-block w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-100 shrink-0"></span>`;
-        }
-
-        const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
         const listedChips = checks
           .filter((item) => item.state === 'LISTED')
           .map(
@@ -1674,7 +2603,82 @@
         `;
       }
 
-      function renderStatusBadges(row) {
+      function renderDomainDnsblBadge(blInfo) {
+        if (!blInfo) return '';
+        if (blInfo.status === 'CHECKING') {
+          return `<span title="Checking domain blacklists..." class="inline-block w-2 h-2 rounded-full bg-slate-300 animate-pulse shrink-0"></span>`;
+        }
+
+        const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
+        const allChips = checks
+          .map((item) => {
+            if (item.state === 'LISTED') {
+              return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
+            }
+            if (item.state === 'BLOCKED') {
+              return `<span title="Blocked on public DoH resolver" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-amber-50 text-amber-700 border border-amber-200"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>${escapeHtml(item.name)} (DoH blocked)</span>`;
+            }
+            return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
+          })
+          .join('');
+
+        if (blInfo.status === 'CLEAN') {
+          return `
+            <span class="inline-flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-toggle-bl="true"
+                title="Clean on Spamhaus DBL, SURBL, URIBL & Barracuda (click to inspect)"
+                class="inline-flex items-center justify-center p-0.5 rounded-full hover:bg-emerald-50 cursor-pointer"
+              ><span class="inline-block w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-100"></span></button>
+              <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">${allChips}</span>
+            </span>
+          `;
+        }
+
+        if (blInfo.status === 'PARTIAL') {
+          return `
+            <span class="inline-flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-toggle-bl="true"
+                title="Clean on SURBL & Barracuda · Spamhaus DBL / URIBL blocked on public DoH (click for details & direct Spamhaus check)"
+                class="inline-flex items-center justify-center p-0.5 rounded-full hover:bg-amber-50 cursor-pointer"
+              ><span class="inline-block w-2 h-2 rounded-full bg-amber-400 ring-2 ring-amber-100"></span></button>
+              <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">
+                ${allChips}
+                <a
+                  href="https://check.spamhaus.org/results?query=${encodeURIComponent(blInfo.domain)}"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-white text-blue-700 border border-blue-200 hover:bg-blue-50"
+                >Verify Spamhaus ↗</a>
+              </span>
+            </span>
+          `;
+        }
+
+        const listedChips = checks
+          .filter((item) => item.state === 'LISTED')
+          .map(
+            (item) =>
+              `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
+          )
+          .join('');
+
+        return `
+          <span class="inline-flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              data-toggle-bl="true"
+              class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition-colors cursor-pointer"
+            >Listed ▾</button>
+            <span class="bl-detail inline-flex flex-wrap items-center gap-1">${listedChips}</span>
+          </span>
+        `;
+      }
+
+      function renderStatusBadges(row, showProvider = true) {
         const badges = [];
 
         if (row.status === 'CHECKING') {
@@ -1703,15 +2707,9 @@
           );
         }
 
-        if (row.provider) {
+        if (row.provider && showProvider) {
           badges.push(
             `<span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border ${row.provider.style}">${escapeHtml(row.provider.name)}</span>`
-          );
-        }
-
-        if (row.ad && row.status === 'OK') {
-          badges.push(
-            `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">DNSSEC</span>`
           );
         }
 
@@ -1745,9 +2743,13 @@
           const suggested = buildSuggestedDmarc(row.target);
           const leadMsg =
             row.status === 'NXDOMAIN' ? 'Domain does not exist' : 'No DMARC record found';
+          const misplacedBanner = row.misplacedNote
+            ? `<div class="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-medium text-amber-800 break-all">${escapeHtml(row.misplacedNote)}</div>`
+            : '';
           return `
             <div class="space-y-1.5">
               <div class="text-slate-500">${leadMsg}</div>
+              ${misplacedBanner}
               <div class="p-2 rounded-lg bg-blue-50/70 border border-blue-200/80 space-y-1">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-[10px] font-semibold uppercase tracking-wide text-blue-700">Suggested DMARC</span>
@@ -1781,8 +2783,6 @@
           const blBadge =
             row.displayType === 'A' && row.ipDnsbl && row.ipDnsbl[val]
               ? renderInlineDnsblBadge(row.ipDnsbl[val])
-              : row.displayType === 'DNSBL' && row.ipDnsbl && row.ipDnsbl[val]
-              ? renderInlineDnsblBadge(row.ipDnsbl[val])
               : '';
 
           return `
@@ -1803,6 +2803,12 @@
           );
         }
 
+        if (Array.isArray(row.cnameChain) && row.cnameChain.length > 0) {
+          lines.push(
+            `<div class="text-[10px] font-mono text-slate-500 mt-0.5">via CNAME → ${escapeHtml(row.cnameChain.join(' → '))}</div>`
+          );
+        }
+
         return `<div class="space-y-0.5">${lines.join('')}</div>`;
       }
 
@@ -1816,8 +2822,12 @@
           const hasIpListed = blEntries.some((b) => b && b.status === 'LISTED');
           const hasDomListed = Boolean(domBl && domBl.status === 'LISTED');
           const hasListed = hasIpListed || hasDomListed;
-          const hasIpClean = blEntries.length > 0 && blEntries.every((b) => b && b.status === 'CLEAN');
-          const hasDomClean = Boolean(domBl && domBl.status === 'CLEAN');
+          const hasIpClean =
+            blEntries.length > 0 &&
+            blEntries.every((b) => b && (b.status === 'CLEAN' || b.status === 'PARTIAL'));
+          const hasDomClean = Boolean(
+            domBl && (domBl.status === 'CLEAN' || domBl.status === 'PARTIAL')
+          );
           const hasClean = !hasListed && (hasIpClean || hasDomClean);
 
           if (statusVal === 'DIFF' && !row.isDiff) return false;
@@ -1929,7 +2939,7 @@
                 ${ttlText}
               </td>
               <td class="px-4">
-                ${renderStatusBadges(row)}
+                ${renderStatusBadges(row, isStartOfGroup)}
               </td>
             </tr>
           `;
@@ -2007,7 +3017,7 @@
       }
 
       /* =====================================================================
-       * Event Listeners & 1-Hour Auto-Cleanup
+       * Event Listeners & 1-Hour Auto-Cleanup with Live Countdown Timer
        * ===================================================================== */
       function setActiveRecordPill(selectedType) {
         state.selectedType = selectedType;
@@ -2081,6 +3091,7 @@
         if (dom.statusFilter) dom.statusFilter.value = 'ALL';
         state.results = [];
         purgeBrowserStorageAndCache();
+        resetAutoCleanTimer();
         showLookupNotice('');
         updateTargetCounter();
         renderResultsTable();
@@ -2116,7 +3127,9 @@
           if (detailEl) {
             const isHidden = detailEl.classList.toggle('hidden');
             const labelBase = toggleBtn.textContent.replace(/[▸▾]/g, '').trim();
-            toggleBtn.textContent = `${labelBase} ${isHidden ? '▸' : '▾'}`;
+            if (labelBase) {
+              toggleBtn.textContent = `${labelBase} ${isHidden ? '▸' : '▾'}`;
+            }
           }
           return;
         }
@@ -2133,16 +3146,47 @@
         if (dom.autoCleanPopup) dom.autoCleanPopup.classList.add('hidden');
       });
 
-      // Purge any residual storage on startup and schedule 1-hour automatic cleanup
+      // Purge any residual storage on startup and schedule 1-hour automatic cleanup with live timer
+      const AUTO_CLEAN_INTERVAL_MS = 60 * 60 * 1000;
+      let autoCleanDeadline = Date.now() + AUTO_CLEAN_INTERVAL_MS;
+
+      function formatAutoCleanCountdown(ms) {
+        const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+        const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+        const seconds = String(totalSeconds % 60).padStart(2, '0');
+        return `${minutes}:${seconds}`;
+      }
+
+      function updateAutoCleanBadge() {
+        if (!dom.autoCleanBadge) return;
+        const remaining = Math.max(0, autoCleanDeadline - Date.now());
+        setText(dom.autoCleanBadge, `No-History · Auto-Clean ${formatAutoCleanCountdown(remaining)}`);
+      }
+
+      function resetAutoCleanTimer() {
+        autoCleanDeadline = Date.now() + AUTO_CLEAN_INTERVAL_MS;
+        updateAutoCleanBadge();
+      }
+
       purgeBrowserStorageAndCache();
+      updateAutoCleanBadge();
+
       setInterval(() => {
-        if (!state.isRunning) {
-          state.results = [];
-          purgeBrowserStorageAndCache();
-          renderResultsTable();
-          showAutoCleanPopup();
+        const remaining = autoCleanDeadline - Date.now();
+        if (remaining <= 0) {
+          if (!state.isRunning) {
+            state.results = [];
+            purgeBrowserStorageAndCache();
+            renderResultsTable();
+            showAutoCleanPopup();
+            resetAutoCleanTimer();
+          } else {
+            updateAutoCleanBadge();
+          }
+        } else {
+          updateAutoCleanBadge();
         }
-      }, 60 * 60 * 1000);
+      }, 1000);
 
       // Initialize counter on load
       updateTargetCounter();
