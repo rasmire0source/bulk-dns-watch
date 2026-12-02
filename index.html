@@ -4,6 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bulk DNS Watch</title>
+  <!-- Pre-warm TLS connections to DoH resolvers so the first Check DNS click is fast & accurate -->
+  <link rel="preconnect" href="https://dns.google" crossorigin />
+  <link rel="preconnect" href="https://cloudflare-dns.com" crossorigin />
+  <link rel="preconnect" href="https://dns10.quad9.net" crossorigin />
+  <link rel="preconnect" href="https://freedns.controld.com" crossorigin />
+  <link rel="preconnect" href="https://wikimedia-dns.org" crossorigin />
   <!-- Browser Tab & Pinned Tab Spider Logo -->
   <meta name="theme-color" content="#dc2626" />
   <link
@@ -580,15 +586,28 @@
           });
       }
 
-      const dnsblQueryLimiter = createLimiter(32);
+      const dnsblQueryLimiter = createLimiter(40);
 
-      function scheduleRender() {
-        if (state.renderScheduled) return;
-        state.renderScheduled = true;
-        requestAnimationFrame(() => {
+      let renderTimer = null;
+      function scheduleRender(immediate = false) {
+        if (immediate) {
+          if (renderTimer) {
+            clearTimeout(renderTimer);
+            renderTimer = null;
+          }
           state.renderScheduled = false;
           renderResultsTable();
-        });
+          return;
+        }
+        if (state.renderScheduled) return;
+        state.renderScheduled = true;
+        renderTimer = setTimeout(() => {
+          renderTimer = null;
+          requestAnimationFrame(() => {
+            state.renderScheduled = false;
+            renderResultsTable();
+          });
+        }, 85);
       }
 
       /* =====================================================================
@@ -1027,8 +1046,6 @@
         quad9raw: 'https://dns10.quad9.net/dns-query',
         controld: 'https://freedns.controld.com/p0',
         wikimedia: 'https://wikimedia-dns.org/dns-query',
-        aanet: 'https://dns.aa.net.uk/dns-query',
-        libredns: 'https://doh.libredns.gr/dns-query',
         freifunk: 'https://doh.ffmuc.net/dns-query',
         cznic: 'https://odvr.nic.cz/doh',
         digitale: 'https://dns.digitale-gesellschaft.ch/dns-query'
@@ -1037,7 +1054,7 @@
       async function fetchWireDoH(endpointUrl, qname, queryType, outerSignal, opts = {}) {
         const wireType = queryType === 'DMARC' ? 'TXT' : queryType;
         const expectedCode = RECORD_TYPE_CODES[wireType] || 1;
-        const timeoutMs = opts.timeoutMs || 3400;
+        const timeoutMs = opts.timeoutMs || 4500;
         // Default CD=1 (Checking Disabled) so domains undergoing NS/registrar transfers resolve immediately like DNSWatch
         const useCd = opts.cd !== undefined ? Boolean(opts.cd) : true;
         const encoded = encodeDnsWireQuery(qname, expectedCode, useCd);
@@ -1142,6 +1159,13 @@
 
           return { status: 'NO DATA', values: [], ttls: [], ad: decoded.ad };
         } catch (err) {
+          if (!opts._retried && (!outerSignal || !outerSignal.aborted)) {
+            return fetchWireDoH(endpointUrl, qname, queryType, outerSignal, {
+              ...opts,
+              _retried: true,
+              timeoutMs: Math.max(timeoutMs, 5000)
+            });
+          }
           return {
             status: 'ERROR',
             values: [],
@@ -1162,8 +1186,11 @@
 
         const wireType = queryType === 'DMARC' ? 'TXT' : queryType;
         const expectedCode = RECORD_TYPE_CODES[wireType];
-        const timeoutMs = opts.timeoutMs || 5500;
-        const useCd = opts.cd !== undefined ? Boolean(opts.cd) : resolverKey === 'google';
+        const timeoutMs = opts.timeoutMs || 6000;
+        const useCd =
+          opts.cd !== undefined
+            ? Boolean(opts.cd)
+            : resolverKey === 'google' || resolverKey === 'cloudflare';
         const cdFlag = useCd ? '&cd=1' : '';
         const ecsFlag = opts.ecs ? `&edns_client_subnet=${encodeURIComponent(opts.ecs)}` : '';
         const params = `name=${encodeURIComponent(qname)}&type=${encodeURIComponent(wireType)}${cdFlag}${ecsFlag}`;
@@ -1305,6 +1332,13 @@
 
           return { status: 'NO DATA', values: [], ttls: [], ad };
         } catch (err) {
+          if (!opts._retried && (!outerSignal || !outerSignal.aborted)) {
+            return fetchSingleDoH(resolverKey, qname, queryType, outerSignal, {
+              ...opts,
+              _retried: true,
+              timeoutMs: Math.max(timeoutMs, 6500)
+            });
+          }
           return {
             status: 'ERROR',
             values: [],
@@ -1448,13 +1482,13 @@
       // 3. If resolvers disagree (stale recursive cache vs newly updated DNS) or miss -> queries server-side NetworkCalc API,
       //    Control D, Wikimedia & AA.net, and selects the freshest authoritative answer instead of letting stale caches outvote it.
       function collectSecondaryResolvers(qname, queryType, outerSignal) {
-        const wireBackups = ['controld', 'wikimedia', 'aanet'];
+        const wireBackups = ['controld', 'wikimedia', 'freifunk', 'cznic'];
         const randomizedName = randomizeDnsCase(qname);
         return Promise.all([
           fetchNetworkCalcDns(qname, queryType, outerSignal),
           ...wireBackups.map((key) =>
             fetchSingleDoH(key, randomizedName, queryType, outerSignal, {
-              timeoutMs: 3200,
+              timeoutMs: 4200,
               cd: true
             }).catch(() => ({ status: 'ERROR', values: [], ttls: [], ad: false }))
           )
@@ -1517,15 +1551,16 @@
       async function fetchAutoDualResolver(qname, queryType, outerSignal) {
         const [gRes, cRes, q9Res] = await Promise.all([
           fetchSingleDoH('google', randomizeDnsCase(qname), queryType, outerSignal, {
-            timeoutMs: 4200,
+            timeoutMs: 5200,
             cd: true,
             ecs: nextFreshEcs()
           }),
           fetchSingleDoH('cloudflare', qname, queryType, outerSignal, {
-            timeoutMs: 4200
+            timeoutMs: 5200,
+            cd: true
           }),
           fetchSingleDoH('quad9raw', randomizeDnsCase(qname), queryType, outerSignal, {
-            timeoutMs: 3600,
+            timeoutMs: 4600,
             cd: true
           })
         ]);
@@ -1903,18 +1938,12 @@
       // Dedicated non-anycast-rotating resolvers eligible for canary verification,
       // plus high-throughput public anycast shards for catching positive LISTED hits.
       const DNSBL_PROBES = [
-        { id: 'wikimedia', resolver: 'wikimedia', canVerifyClean: true },
-        { id: 'aanet', resolver: 'aanet', canVerifyClean: true },
-        { id: 'libredns', resolver: 'libredns', canVerifyClean: true },
-        { id: 'digitale', resolver: 'digitale', canVerifyClean: true },
         { id: 'controld', resolver: 'controld', canVerifyClean: true },
-        { id: 'dnssb', resolver: 'dnssb', canVerifyClean: true },
+        { id: 'wikimedia', resolver: 'wikimedia', canVerifyClean: true },
         { id: 'freifunk', resolver: 'freifunk', canVerifyClean: true },
         { id: 'cznic', resolver: 'cznic', canVerifyClean: true },
         { id: 'google-1', resolver: 'google', ecs: '1.1.1.0/24', canVerifyClean: false },
-        { id: 'google-2', resolver: 'google', ecs: '8.8.8.0/24', canVerifyClean: false },
-        { id: 'google-3', resolver: 'google', ecs: '9.9.9.0/24', canVerifyClean: false },
-        { id: 'google-4', resolver: 'google', ecs: '208.67.222.0/24', canVerifyClean: false }
+        { id: 'google-2', resolver: 'google', ecs: '8.8.8.0/24', canVerifyClean: false }
       ];
 
       const FAST_DNSBL_PROBES = [
@@ -1931,7 +1960,7 @@
 
         const pending = dnsblQueryLimiter(() =>
           fetchSingleDoH(probe.resolver, zoneObj.canary, 'A', outerSignal, {
-            timeoutMs: 2600,
+            timeoutMs: 3800,
             ecs: probe.ecs || undefined
           })
         )
@@ -1996,7 +2025,7 @@
           for (const probe of probes) {
             dnsblQueryLimiter(() =>
               fetchSingleDoH(probe.resolver, queryHost, 'A', outerSignal, {
-                timeoutMs: 2800,
+                timeoutMs: 3800,
                 ecs: probe.ecs || undefined
               })
             )
@@ -2019,6 +2048,8 @@
                     if (settled) return;
                     if (canaryOk) {
                       verifiedClean = true;
+                      finish({ name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false });
+                      return;
                     } else {
                       sawBlocked = true;
                     }
@@ -2039,7 +2070,8 @@
       function checkSingleDnsblZone(ipv4, zoneObj, outerSignal) {
         const reversed = ipv4.trim().split('.').reverse().join('.');
         const queryHost = `${reversed}.${zoneObj.zone}`;
-        return evaluateDnsblZoneWithProbes(queryHost, zoneObj, DNSBL_PROBES, outerSignal);
+        const probePool = zoneObj.strictCanary ? DNSBL_PROBES : FAST_DNSBL_PROBES;
+        return evaluateDnsblZoneWithProbes(queryHost, zoneObj, probePool, outerSignal);
       }
 
       function checkIpDnsbl(ipv4, outerSignal) {
@@ -2079,7 +2111,8 @@
         const pending = Promise.all(
           ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => {
             const queryHost = `${host}.${z.zone}`;
-            return evaluateDnsblZoneWithProbes(queryHost, z, DNSBL_PROBES, outerSignal);
+            const probePool = z.strictCanary ? DNSBL_PROBES : FAST_DNSBL_PROBES;
+            return evaluateDnsblZoneWithProbes(queryHost, z, probePool, outerSignal);
           })
         )
           .then((checks) => {
@@ -2366,10 +2399,55 @@
 
         let completed = 0;
         const total = tasks.length;
-        const workerLimiter = createLimiter(16);
-        const backgroundDnsblTasks = [];
+        const workerLimiter = createLimiter(20);
+        const backgroundTasks = [];
+        const rowsByTarget = new Map();
+        const domainPipelineStarted = new Set();
 
-        // Step 1: Run primary DNS lookups first at full speed (Google + Cloudflare in parallel)
+        for (const t of tasks) {
+          if (!rowsByTarget.has(t.target)) {
+            rowsByTarget.set(t.target, []);
+          }
+          rowsByTarget.get(t.target).push(t);
+        }
+
+        function triggerDomainEnrichment(target, knownIps = []) {
+          if (domainPipelineStarted.has(target)) return;
+          domainPipelineStarted.add(target);
+
+          const domainRows = rowsByTarget.get(target) || [];
+          const primaryRow = domainRows[0];
+          if (!primaryRow) return;
+
+          const existingProviderRow = domainRows.find((r) => r.provider);
+          if (existingProviderRow && existingProviderRow.provider) {
+            for (const peer of domainRows) {
+              peer.provider = existingProviderRow.provider;
+            }
+          } else {
+            backgroundTasks.push(
+              resolveDomainProvider(resolverMode, target, controller.signal).then((prov) => {
+                if (prov) {
+                  for (const peer of domainRows) {
+                    peer.provider = prov;
+                  }
+                  scheduleRender();
+                }
+              })
+            );
+          }
+
+          backgroundTasks.push(
+            autoCheckRowDomainDnsbl(primaryRow, controller.signal, knownIps).then(() => {
+              for (const peer of domainRows) {
+                peer.domainDnsbl = primaryRow.domainDnsbl;
+              }
+              scheduleRender();
+            })
+          );
+        }
+
+        // Streaming pipeline: resolve DNS and immediately kick off IPv4 & Domain DNSBL checks per row
         await Promise.all(
           tasks.map((row) =>
             workerLimiter(async () => {
@@ -2395,6 +2473,10 @@
                 if (baseDom && row.provider) {
                   state.providerCache.set(baseDom, Promise.resolve(row.provider));
                 }
+                const domainRows = rowsByTarget.get(row.target) || [];
+                for (const peer of domainRows) {
+                  if (!peer.provider) peer.provider = row.provider;
+                }
               } else if (row.displayType === 'PTR' && row.status === 'OK') {
                 row.provider = detectPtrProvider(row.values);
               } else if (row.displayType === 'A' && row.status === 'OK') {
@@ -2403,6 +2485,27 @@
                     name: 'Sinkhole IP',
                     style: 'bg-amber-50 text-amber-800 border-amber-200'
                   };
+                }
+              }
+
+              // Immediately start IPv4 DNSBL check as soon as an A or PTR row resolves
+              if (
+                (row.displayType === 'A' && row.status === 'OK') ||
+                (row.displayType === 'PTR' && row.isIp)
+              ) {
+                backgroundTasks.push(autoCheckRowDnsbl(row, controller.signal));
+              }
+
+              // Immediately start Domain DNSBL + Provider check (reusing A-record IPs if available)
+              if (!row.isIp) {
+                const domainRows = rowsByTarget.get(row.target) || [];
+                const aRow = domainRows.find((r) => r.displayType === 'A');
+                if (!aRow || aRow.status !== 'CHECKING') {
+                  const knownIps =
+                    aRow && aRow.status === 'OK'
+                      ? aRow.values.filter((v) => isValidIPv4(v))
+                      : [];
+                  triggerDomainEnrichment(row.target, knownIps);
                 }
               }
 
@@ -2416,61 +2519,8 @@
           )
         );
 
-        // Step 2: Resolve DNS Provider for any domain rows without NS & run Domain/IPv4 blacklist checks
-        if (!controller.signal.aborted) {
-          const seenDomains = new Set();
-          for (const row of tasks) {
-            if (!row.isIp && !seenDomains.has(row.target)) {
-              seenDomains.add(row.target);
-              const domainRows = tasks.filter((r) => r.target === row.target);
-              const existingProviderRow = domainRows.find((r) => r.provider);
-              const knownDomainIps = [];
-              for (const peer of domainRows) {
-                if (peer.displayType === 'A' && peer.status === 'OK' && Array.isArray(peer.values)) {
-                  for (const val of peer.values) {
-                    if (isValidIPv4(val) && !knownDomainIps.includes(val)) {
-                      knownDomainIps.push(val);
-                    }
-                  }
-                }
-              }
-
-              if (existingProviderRow && existingProviderRow.provider) {
-                for (const peer of domainRows) {
-                  peer.provider = existingProviderRow.provider;
-                }
-              } else {
-                backgroundDnsblTasks.push(
-                  resolveDomainProvider(resolverMode, row.target, controller.signal).then((prov) => {
-                    if (prov) {
-                      for (const peer of domainRows) {
-                        peer.provider = prov;
-                      }
-                      scheduleRender();
-                    }
-                  })
-                );
-              }
-
-              backgroundDnsblTasks.push(
-                autoCheckRowDomainDnsbl(row, controller.signal, knownDomainIps).then(() => {
-                  for (const peer of domainRows) {
-                    peer.domainDnsbl = row.domainDnsbl;
-                  }
-                })
-              );
-            }
-            if (
-              (row.displayType === 'A' && row.status === 'OK') ||
-              (row.displayType === 'PTR' && row.isIp)
-            ) {
-              backgroundDnsblTasks.push(autoCheckRowDnsbl(row, controller.signal));
-            }
-          }
-
-          if (backgroundDnsblTasks.length > 0) {
-            await Promise.allSettled(backgroundDnsblTasks);
-          }
+        if (backgroundTasks.length > 0 && !controller.signal.aborted) {
+          await Promise.allSettled(backgroundTasks);
         }
 
         state.isRunning = false;
@@ -2495,7 +2545,7 @@
           }
         }, 4000);
 
-        renderResultsTable();
+        scheduleRender(true);
       }
 
       /* =====================================================================
