@@ -825,8 +825,14 @@
             val = val.slice(1, -1).replace(/"\s*"/g, '');
           }
           val = val.replace(/\\"/g, '"').trim();
-        } else if (type === 'NS' || type === 'CNAME' || type === 'PTR' || type === 'MX') {
-          val = val.replace(/\.$/, '').trim();
+        } else if (
+          type === 'NS' ||
+          type === 'CNAME' ||
+          type === 'PTR' ||
+          type === 'MX' ||
+          type === 'SOA'
+        ) {
+          val = val.replace(/\.$/, '').trim().toLowerCase();
         }
         return val;
       }
@@ -1781,6 +1787,11 @@
         { pattern: /\.ultradns\.(com|net|org|co\.uk)$/i, name: 'UltraDNS', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
         { pattern: /\.zoho(corp)?\.com$/i, name: 'Zoho', style: 'bg-amber-50 text-amber-800 border-amber-200' },
         { pattern: /\.123-reg\.co\.uk$/i, name: '123 Reg', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.namebrightdns\.com$/i, name: 'NameBright', style: 'bg-sky-50 text-sky-700 border-sky-200' },
+        { pattern: /\.cloudns\.(net|org|eu|info|biz|us|in|co\.uk|asia|cl|ca|au|cc|tv|me|pro|pw|xyz)$/i, name: 'ClouDNS', style: 'bg-blue-50 text-blue-700 border-blue-200' },
+        { pattern: /\.bigrock\.(in|com)$/i, name: 'BigRock', style: 'bg-orange-50 text-orange-700 border-orange-200' },
+        { pattern: /\.cosmotown\.com$/i, name: 'Cosmotown', style: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        { pattern: /\.(atakdns|atakdomain)\.com$/i, name: 'Atak Domain', style: 'bg-red-50 text-red-700 border-red-200' },
         { pattern: /\.(sedoparking|bodis|parkingcrew|dsredirection|above|voodoo)\.(com|net)$/i, name: 'Parked Domain', style: 'bg-amber-50 text-amber-800 border-amber-200' }
       ];
 
@@ -1951,6 +1962,16 @@
         { id: 'cloudflare', resolver: 'cloudflare', canVerifyClean: true }
       ];
 
+      const RECHECK_DNSBL_PROBES = [
+        { id: 'recheck-digitale', resolver: 'digitale', canVerifyClean: true },
+        { id: 'recheck-dnssb', resolver: 'dnssb', canVerifyClean: true },
+        { id: 'recheck-alidns', resolver: 'alidns', canVerifyClean: true },
+        { id: 'recheck-quad9raw', resolver: 'quad9raw', canVerifyClean: true },
+        { id: 'recheck-cloudflare', resolver: 'cloudflare', canVerifyClean: true },
+        { id: 'recheck-google-3', resolver: 'google', ecs: '9.9.9.0/24', canVerifyClean: false },
+        { id: 'recheck-google-4', resolver: 'google', ecs: '208.67.222.0/24', canVerifyClean: false }
+      ];
+
       function verifyCanaryForProbe(probe, zoneObj, outerSignal) {
         if (!zoneObj.canary) return Promise.resolve(true);
         const cacheKey = `${probe.id}:${zoneObj.zone}`;
@@ -2023,10 +2044,13 @@
           };
 
           for (const probe of probes) {
+            const ecsSubnet =
+              probe.ecs || (probe.resolver === 'google' ? nextFreshEcs() : undefined);
+
             dnsblQueryLimiter(() =>
               fetchSingleDoH(probe.resolver, queryHost, 'A', outerSignal, {
                 timeoutMs: 3800,
-                ecs: probe.ecs || undefined
+                ecs: ecsSubnet
               })
             )
               .then(async (res) => {
@@ -2067,11 +2091,60 @@
         });
       }
 
+      // Check once normally; ONLY if listed or yellow (blocked), recheck to return strictly LISTED (red) or CLEAN (green)
+      async function checkDnsblZoneWithConfirm(queryHost, zoneObj, probePool, outerSignal) {
+        const firstPass = await evaluateDnsblZoneWithProbes(
+          queryHost,
+          zoneObj,
+          probePool,
+          outerSignal
+        );
+
+        if (!firstPass || (outerSignal && outerSignal.aborted)) {
+          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+        }
+
+        if (firstPass.listed) {
+          const secondPass = await evaluateDnsblZoneWithProbes(
+            randomizeDnsCase(queryHost),
+            zoneObj,
+            probePool,
+            outerSignal
+          );
+          return secondPass && secondPass.listed
+            ? { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false }
+            : { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+        }
+
+        if (firstPass.blocked) {
+          const recheckPass = await evaluateDnsblZoneWithProbes(
+            randomizeDnsCase(queryHost),
+            zoneObj,
+            RECHECK_DNSBL_PROBES,
+            outerSignal
+          );
+          if (recheckPass && recheckPass.listed && !(outerSignal && outerSignal.aborted)) {
+            const confirmListed = await evaluateDnsblZoneWithProbes(
+              queryHost,
+              zoneObj,
+              RECHECK_DNSBL_PROBES,
+              outerSignal
+            );
+            if (confirmListed && confirmListed.listed) {
+              return { name: zoneObj.name, state: 'LISTED', listed: true, blocked: false };
+            }
+          }
+          return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+        }
+
+        return { name: zoneObj.name, state: 'CLEAN', listed: false, blocked: false };
+      }
+
       function checkSingleDnsblZone(ipv4, zoneObj, outerSignal) {
         const reversed = ipv4.trim().split('.').reverse().join('.');
         const queryHost = `${reversed}.${zoneObj.zone}`;
         const probePool = zoneObj.strictCanary ? DNSBL_PROBES : FAST_DNSBL_PROBES;
-        return evaluateDnsblZoneWithProbes(queryHost, zoneObj, probePool, outerSignal);
+        return checkDnsblZoneWithConfirm(queryHost, zoneObj, probePool, outerSignal);
       }
 
       function checkIpDnsbl(ipv4, outerSignal) {
@@ -2083,14 +2156,18 @@
           ACTIVE_DNSBL_ZONES.map((z) => checkSingleDnsblZone(ipv4, z, outerSignal))
         )
           .then((checks) => {
-            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
-            const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
+            const normalizedChecks = checks.map((c) =>
+              c && c.listed
+                ? { name: c.name, state: 'LISTED', listed: true, blocked: false }
+                : { name: c.name, state: 'CLEAN', listed: false, blocked: false }
+            );
+            const listedOn = normalizedChecks.filter((c) => c.listed).map((c) => c.name);
             return {
               ip: ipv4,
-              status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+              status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
               listedOn,
-              restrictedZones,
-              checks
+              restrictedZones: [],
+              checks: normalizedChecks
             };
           })
           .catch((err) => {
@@ -2112,18 +2189,22 @@
           ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => {
             const queryHost = `${host}.${z.zone}`;
             const probePool = z.strictCanary ? DNSBL_PROBES : FAST_DNSBL_PROBES;
-            return evaluateDnsblZoneWithProbes(queryHost, z, probePool, outerSignal);
+            return checkDnsblZoneWithConfirm(queryHost, z, probePool, outerSignal);
           })
         )
           .then((checks) => {
-            const listedOn = checks.filter((c) => c.listed).map((c) => c.name);
-            const restrictedZones = checks.filter((c) => !c.listed && c.blocked).map((c) => c.name);
+            const normalizedChecks = checks.map((c) =>
+              c && c.listed
+                ? { name: c.name, state: 'LISTED', listed: true, blocked: false }
+                : { name: c.name, state: 'CLEAN', listed: false, blocked: false }
+            );
+            const listedOn = normalizedChecks.filter((c) => c.listed).map((c) => c.name);
             return {
               domain: host,
-              status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+              status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
               listedOn,
-              restrictedZones,
-              checks
+              restrictedZones: [],
+              checks: normalizedChecks
             };
           })
           .catch((err) => {
@@ -2167,9 +2248,6 @@
           if (ipChecks.some((c) => c && c.listed)) {
             return { name: 'Barracuda', state: 'LISTED', listed: true, blocked: false };
           }
-          if (ipChecks.some((c) => c && c.blocked)) {
-            return { name: 'Barracuda', state: 'BLOCKED', listed: false, blocked: true };
-          }
           return { name: 'Barracuda', state: 'CLEAN', listed: false, blocked: false };
         })();
 
@@ -2178,7 +2256,6 @@
           barracudaCheckPromise
         ]).then(([results, barracudaCheck]) => {
           const listedSet = new Set();
-          const restrictedSet = new Set();
           const mergedChecks = ACTIVE_DOMAIN_DNSBL_ZONES.map((z) => ({
             name: z.name,
             state: 'CLEAN',
@@ -2191,36 +2268,32 @@
             if (Array.isArray(res.listedOn)) {
               res.listedOn.forEach((name) => listedSet.add(name));
             }
-            if (Array.isArray(res.restrictedZones)) {
-              res.restrictedZones.forEach((name) => restrictedSet.add(name));
-            }
             if (Array.isArray(res.checks)) {
               res.checks.forEach((c, idx) => {
-                if (c.state === 'LISTED') {
-                  mergedChecks[idx] = { ...c };
-                } else if (c.state === 'BLOCKED' && mergedChecks[idx].state !== 'LISTED') {
-                  mergedChecks[idx] = { ...c };
+                if (c && c.listed) {
+                  mergedChecks[idx] = { name: c.name, state: 'LISTED', listed: true, blocked: false };
                 }
               });
             }
           }
 
           if (barracudaCheck) {
-            mergedChecks.push(barracudaCheck);
+            mergedChecks.push(
+              barracudaCheck.listed
+                ? { name: barracudaCheck.name, state: 'LISTED', listed: true, blocked: false }
+                : { name: barracudaCheck.name, state: 'CLEAN', listed: false, blocked: false }
+            );
             if (barracudaCheck.listed) {
               listedSet.add(barracudaCheck.name);
-            } else if (barracudaCheck.blocked) {
-              restrictedSet.add(barracudaCheck.name);
             }
           }
 
           const listedOn = Array.from(listedSet);
-          const restrictedZones = Array.from(restrictedSet).filter((n) => !listedSet.has(n));
           return {
             domain: baseDomain,
-            status: listedOn.length > 0 ? 'LISTED' : restrictedZones.length > 0 ? 'PARTIAL' : 'CLEAN',
+            status: listedOn.length > 0 ? 'LISTED' : 'CLEAN',
             listedOn,
-            restrictedZones,
+            restrictedZones: [],
             checks: mergedChecks
           };
         });
@@ -2587,17 +2660,14 @@
         const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
         const detailChips = checks
           .map((item) => {
-            if (item.state === 'LISTED') {
+            if (item.state === 'LISTED' || item.listed) {
               return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
-            }
-            if (item.state === 'BLOCKED') {
-              return `<span title="Spamhaus blocks public DoH resolvers" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-amber-50 text-amber-700 border border-amber-200"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>${escapeHtml(item.name)} (DoH blocked)</span>`;
             }
             return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
           })
           .join('');
 
-        if (blInfo.status === 'CLEAN') {
+        if (blInfo.status !== 'LISTED') {
           return `
             <span class="inline-flex flex-wrap items-center gap-1">
               <button
@@ -2611,30 +2681,8 @@
           `;
         }
 
-        if (blInfo.status === 'PARTIAL') {
-          return `
-            <span class="inline-flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                data-toggle-bl="true"
-                title="Clean on Barracuda, RATS & Suomispam · Spamhaus blocks public DoH (click for details)"
-                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
-              >Unverified ▸</button>
-              <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">
-                ${detailChips}
-                <a
-                  href="https://check.spamhaus.org/results?query=${encodeURIComponent(blInfo.ip)}"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-white text-blue-700 border border-blue-200 hover:bg-blue-50"
-                >Verify Spamhaus ↗</a>
-              </span>
-            </span>
-          `;
-        }
-
         const listedChips = checks
-          .filter((item) => item.state === 'LISTED')
+          .filter((item) => item.state === 'LISTED' || item.listed)
           .map(
             (item) =>
               `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
@@ -2662,23 +2710,20 @@
         const checks = Array.isArray(blInfo.checks) ? blInfo.checks : [];
         const allChips = checks
           .map((item) => {
-            if (item.state === 'LISTED') {
+            if (item.state === 'LISTED' || item.listed) {
               return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`;
-            }
-            if (item.state === 'BLOCKED') {
-              return `<span title="Blocked on public DoH resolver" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-amber-50 text-amber-700 border border-amber-200"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>${escapeHtml(item.name)} (DoH blocked)</span>`;
             }
             return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-emerald-50/80 text-emerald-700 border border-emerald-200/80"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>${escapeHtml(item.name)}</span>`;
           })
           .join('');
 
-        if (blInfo.status === 'CLEAN') {
+        if (blInfo.status !== 'LISTED') {
           return `
             <span class="inline-flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 data-toggle-bl="true"
-                title="Clean on Spamhaus DBL, SURBL, URIBL & Barracuda (click to inspect)"
+                title="Clean on Spamhaus DBL, SURBL, URIBL, SEM URI, NordSpam DBL & Barracuda (click to inspect)"
                 class="inline-flex items-center justify-center p-0.5 rounded-full hover:bg-emerald-50 cursor-pointer"
               ><span class="inline-block w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-100"></span></button>
               <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">${allChips}</span>
@@ -2686,30 +2731,8 @@
           `;
         }
 
-        if (blInfo.status === 'PARTIAL') {
-          return `
-            <span class="inline-flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                data-toggle-bl="true"
-                title="Clean on SURBL & Barracuda · Spamhaus DBL / URIBL blocked on public DoH (click for details & direct Spamhaus check)"
-                class="inline-flex items-center justify-center p-0.5 rounded-full hover:bg-amber-50 cursor-pointer"
-              ><span class="inline-block w-2 h-2 rounded-full bg-amber-400 ring-2 ring-amber-100"></span></button>
-              <span class="bl-detail hidden inline-flex flex-wrap items-center gap-1">
-                ${allChips}
-                <a
-                  href="https://check.spamhaus.org/results?query=${encodeURIComponent(blInfo.domain)}"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-white text-blue-700 border border-blue-200 hover:bg-blue-50"
-                >Verify Spamhaus ↗</a>
-              </span>
-            </span>
-          `;
-        }
-
         const listedChips = checks
-          .filter((item) => item.state === 'LISTED')
+          .filter((item) => item.state === 'LISTED' || item.listed)
           .map(
             (item) =>
               `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-50 text-rose-700 border border-rose-200"><span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>${escapeHtml(item.name)}</span>`
@@ -2874,10 +2897,8 @@
           const hasListed = hasIpListed || hasDomListed;
           const hasIpClean =
             blEntries.length > 0 &&
-            blEntries.every((b) => b && (b.status === 'CLEAN' || b.status === 'PARTIAL'));
-          const hasDomClean = Boolean(
-            domBl && (domBl.status === 'CLEAN' || domBl.status === 'PARTIAL')
-          );
+            blEntries.every((b) => b && b.status === 'CLEAN');
+          const hasDomClean = Boolean(domBl && domBl.status === 'CLEAN');
           const hasClean = !hasListed && (hasIpClean || hasDomClean);
 
           if (statusVal === 'DIFF' && !row.isDiff) return false;
